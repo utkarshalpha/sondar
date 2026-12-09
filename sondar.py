@@ -1,0 +1,1315 @@
+"""Sondar: voice typing for Windows, on Deepgram or Speechmatics, with optional AI polish via Groq.
+
+  Ctrl+Win      start talking; Ctrl+Win again sends the text to where your cursor is
+  Esc           cancel
+  Alt+Shift+Z   paste the last dictation again
+
+Tray icon (by the clock): right-click for Microphone, Settings, Quit.
+Files live in %USERPROFILE%\.sondar (keys.json, settings.json, usage.json, log.txt).
+
+  python sondar.py                          run (opens Settings first if there is no key)
+  python sondar.py --settings               open Settings (in the running copy, if there is one)
+  python sondar.py --test x.wav [--engine deepgram|speechmatics]
+                                            transcribe a 16 kHz mono wav and print it
+"""
+import array
+import asyncio
+import ctypes
+import ctypes.wintypes as wt
+import json
+import math
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.parse
+import urllib.request
+import wave
+import webbrowser
+import winsound
+from tkinter import ttk
+
+import keyboard
+import pyperclip
+import sounddevice as sd
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+from websockets.asyncio.client import connect
+
+# Not under AppData: the Microsoft Store Python silently redirects AppData writes into its own package folder.
+HOME = os.path.join(os.path.expanduser("~"), ".sondar")
+KEYS_FILE = os.path.join(HOME, "keys.json")
+SETTINGS_FILE = os.path.join(HOME, "settings.json")
+USAGE_FILE = os.path.join(HOME, "usage.json")
+LOG_FILE = os.path.join(HOME, "log.txt")
+OPEN_SETTINGS_FLAG = os.path.join(HOME, "open-settings")
+STARTUP_LNK = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs\Startup\Sondar.lnk")
+STARTMENU_LNK = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs\Sondar.lnk")
+FROZEN = getattr(sys, "frozen", False)                       # running as the released Sondar.exe
+ASSETS = os.path.join(getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__))), "assets")
+ICON_FILE = os.path.join(ASSETS, "icon.ico")
+URL = "wss://eu2.rt.speechmatics.com/v2"
+RATE = 16000
+TAP = 0.5            # a press shorter than this is a tap; two taps lock hands-free
+MAX_SECONDS = 20 * 60
+DEFAULTS = {
+    "language": "en",
+    "groq_model": "openai/gpt-oss-120b",   # AI polish, only when a Groq key is set
+    "mic": "",                             # input device name; empty = Windows default
+    "engine": "speechmatics",              # "speechmatics" or "deepgram"
+}
+CLEANUP_PROMPT = (
+    "You clean up dictated text before it is pasted. Remove filler words (um, uh, like, you know), "
+    "false starts and repeats. When the speaker corrects themselves (\"no wait\", \"actually\", \"I mean\"), "
+    "keep only the corrected version. Fix grammar, punctuation and capitalisation. If they dictate a list, "
+    "format it as a list. Spoken \"new line\" / \"new paragraph\" become line breaks. Keep their words, tone "
+    "and language; do not summarise, answer questions, or add anything. Reply with the cleaned text only."
+)
+os.makedirs(HOME, exist_ok=True)
+
+user32, gdi32, kernel32 = ctypes.windll.user32, ctypes.windll.gdi32, ctypes.windll.kernel32
+for fn in ("GetDC", "GetParent", "GetForegroundWindow"):
+    getattr(user32, fn).restype = ctypes.c_void_p
+user32.GetDC.argtypes = [ctypes.c_void_p]
+user32.ReleaseDC.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+user32.GetParent.argtypes = [ctypes.c_void_p]
+user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.RECT)]
+user32.UpdateLayeredWindow.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                       ctypes.c_void_p, ctypes.c_void_p, wt.DWORD, ctypes.c_void_p, wt.DWORD]
+gdi32.CreateCompatibleDC.restype = ctypes.c_void_p
+gdi32.CreateCompatibleDC.argtypes = [ctypes.c_void_p]
+gdi32.CreateDIBSection.restype = ctypes.c_void_p
+gdi32.CreateDIBSection.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wt.UINT, ctypes.POINTER(ctypes.c_void_p),
+                                   ctypes.c_void_p, wt.DWORD]
+gdi32.SelectObject.restype = ctypes.c_void_p
+gdi32.SelectObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+gdi32.DeleteDC.argtypes = [ctypes.c_void_p]
+
+
+def log(msg):
+    with open(LOG_FILE, "a", encoding="utf-8") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+
+
+# ---------------------------------------------------------------- files
+
+def load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return {**default, **json.load(f)}
+    except (FileNotFoundError, ValueError):
+        return dict(default)
+
+
+def save_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+
+
+def load_settings():
+    return load_json(SETTINGS_FILE, DEFAULTS)
+
+
+def load_keys():
+    keys = load_json(KEYS_FILE, {"speechmatics": "", "deepgram": "", "groq": ""})
+    return {k: (v or "").strip() for k, v in keys.items()}
+
+
+def add_usage(seconds):
+    month = time.strftime("%Y-%m")
+    u = load_json(USAGE_FILE, {})
+    u[month] = u.get(month, 0) + seconds
+    save_json(USAGE_FILE, u)
+
+
+def month_minutes():
+    return load_json(USAGE_FILE, {}).get(time.strftime("%Y-%m"), 0) / 60
+
+
+def account_minutes(key):
+    """Minutes this month on the whole Speechmatics account, or None. Speechmatics may add live minutes a day late."""
+    url = "https://asr.api.speechmatics.com/v2/usage?since={}-01&until={}".format(time.strftime("%Y-%m"),
+                                                                              time.strftime("%Y-%m-%d"))
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}", "User-Agent": "sondar"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return sum(float(s.get("duration_hrs", 0)) for s in json.load(r).get("summary", [])
+                       if s.get("mode") == "realtime") * 60
+    except Exception as e:
+        log(f"usage check failed: {e!r}")
+        return None
+
+
+def microphones():
+    """Input device names on the default audio system, without the 'Sound Mapper' aliases."""
+    try:
+        api = sd.query_devices(kind="input")["hostapi"]
+        names = []
+        for d in sd.query_devices():
+            n = d["name"]
+            if d["max_input_channels"] > 0 and d["hostapi"] == api and n not in names \
+                    and not n.startswith(("Microsoft Sound Mapper", "Primary Sound Capture")):
+                names.append(n)
+        return names
+    except Exception as e:
+        log(f"mic list failed: {e!r}")
+        return []
+
+
+def mic_index(name):
+    if not name:
+        return None
+    try:
+        api = sd.query_devices(kind="input")["hostapi"]
+        for i, d in enumerate(sd.query_devices()):
+            if d["name"] == name and d["hostapi"] == api and d["max_input_channels"] > 0:
+                return i
+    except Exception:
+        pass
+    return None                                            # unplugged: fall back to the Windows default
+
+
+# ---------------------------------------------------------------- speech + cleanup
+
+class SpeechmaticsError(Exception):
+    pass
+
+
+ENGINES = {"speechmatics": "Speechmatics", "deepgram": "Deepgram"}
+
+
+def friendly(err, engine="speechmatics"):
+    name, s = ENGINES[engine], str(err).lower()
+    if any(w in s for w in ("not_authorised", "401", "403", "unauthor", "forbidden")):
+        return f"{name} key not working. Update it in Settings."
+    if "concurrent" in s:
+        return f"{name} is busy. Try again in a moment."
+    if any(w in s for w in ("quota", "insufficient", "402", "429", "limit", "funds", "balance")):
+        return f"{name} credits used up. Update the key in Settings."
+    if any(w in s for w in ("getaddrinfo", "timed out", "timeout", "connect")):
+        return f"Can't reach {name}. Check your internet."
+    return f"Dictation failed: {err}"
+
+
+def tidy(text):
+    return re.sub(r"\s+([.,?!;:])", r"\1", text).strip()
+
+
+def spoken_breaks(text):
+    text = re.sub(r"\s*\bnew paragraph\b[.,]?\s*", "\n\n", text, flags=re.I)
+    return re.sub(r"\s*\bnew line\b[.,]?\s*", "\n", text, flags=re.I).strip()
+
+
+async def transcribe(key, settings, audio_chunks, on_partial, on_ready=lambda: None):
+    """Stream audio_chunks (asyncio.Queue of bytes, None = end) to Speechmatics, return the full text.
+    on_partial(confirmed, in_progress) gets the words as they are heard."""
+    config = {
+        "language": settings["language"],
+        "operating_point": "enhanced",
+        "enable_partials": True,
+        "max_delay": 2.0,
+    }
+    if settings["language"] == "en":
+        config["transcript_filtering_config"] = {"remove_disfluencies": True}
+    finals = []
+    async with connect(URL, additional_headers={"Authorization": f"Bearer {key}"},
+                       max_size=None, open_timeout=8) as ws:
+        await ws.send(json.dumps({
+            "message": "StartRecognition",
+            "audio_format": {"type": "raw", "encoding": "pcm_s16le", "sample_rate": RATE},
+            "transcription_config": config,
+        }))
+        while True:
+            m = json.loads(await ws.recv())
+            if m.get("message") == "RecognitionStarted":
+                break
+            if m.get("message") == "Error":
+                raise SpeechmaticsError(f"{m.get('type')}: {m.get('reason')}")
+        on_ready()
+
+        async def send():
+            sent = 0
+            while (chunk := await audio_chunks.get()) is not None:
+                await ws.send(chunk)
+                sent += 1
+            await ws.send(json.dumps({"message": "EndOfStream", "last_seq_no": sent}))
+
+        sender = asyncio.create_task(send())
+        try:
+            async for raw in ws:
+                m = json.loads(raw)
+                kind = m.get("message")
+                if kind == "AddTranscript":
+                    text = tidy(m.get("metadata", {}).get("transcript", ""))
+                    if text:
+                        finals.append(text)
+                    on_partial(" ".join(finals), "")
+                elif kind == "AddPartialTranscript":
+                    on_partial(" ".join(finals), tidy(m.get("metadata", {}).get("transcript", "")))
+                elif kind == "Error":
+                    raise SpeechmaticsError(f"{m.get('type')}: {m.get('reason')}")
+                elif kind == "Warning":
+                    log("warning: " + json.dumps(m))
+                elif kind == "EndOfTranscript":
+                    break
+            await sender
+        finally:
+            sender.cancel()
+    return tidy(" ".join(finals))
+
+
+async def transcribe_deepgram(key, settings, audio_chunks, on_partial, on_ready=lambda: None):
+    """Same contract as transcribe(), on Deepgram Nova-3."""
+    params = urllib.parse.urlencode({
+        "model": "nova-3", "language": settings["language"], "encoding": "linear16", "sample_rate": RATE,
+        "channels": 1, "smart_format": "true", "punctuate": "true", "interim_results": "true", "endpointing": 400,
+    })
+    finals = []
+    async with connect(f"wss://api.deepgram.com/v1/listen?{params}",
+                       additional_headers={"Authorization": f"Token {key}"}, max_size=None, open_timeout=8) as ws:
+        on_ready()
+
+        async def send():
+            while (chunk := await audio_chunks.get()) is not None:
+                await ws.send(chunk)
+            await ws.send(json.dumps({"type": "CloseStream"}))   # Deepgram sends the last words, then closes
+
+        sender = asyncio.create_task(send())
+        try:
+            async for raw in ws:
+                m = json.loads(raw)
+                if m.get("type") != "Results":
+                    continue
+                text = tidy(m["channel"]["alternatives"][0].get("transcript", ""))
+                if m.get("is_final"):
+                    if text:
+                        finals.append(text)
+                    on_partial(" ".join(finals), "")
+                else:
+                    on_partial(" ".join(finals), text)
+            await sender
+        finally:
+            sender.cancel()
+    return tidy(" ".join(finals))
+
+
+def transcribe_with(engine):
+    return transcribe_deepgram if engine == "deepgram" else transcribe
+
+
+def cleanup(text, keys, settings):
+    """Optional AI polish with Groq. Falls back to the plain transcript on any problem."""
+    text = spoken_breaks(text)
+    if not (keys.get("groq") and len(text.split()) > 2):
+        return text
+    prompt = CLEANUP_PROMPT + " Keep existing line breaks. Keep names and brand spellings exactly as given."
+    body = json.dumps({
+        "model": settings["groq_model"],
+        "messages": [{"role": "system", "content": prompt},
+                     {"role": "user", "content": f"<dictation>{text}</dictation>"}],
+        "temperature": 0,
+        "reasoning_effort": "low",
+    }).encode()
+    req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=body, headers={
+        "Authorization": f"Bearer {keys['groq']}", "Content-Type": "application/json", "User-Agent": "sondar"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            out = json.load(r)["choices"][0]["message"]["content"].strip()
+        out = re.sub(r"^<dictation>|</dictation>$", "", out).strip()
+        out = "\n".join(line.rstrip() for line in out.splitlines())
+        if out and len(out) < len(text) * 1.5 + 20:     # it cleaned, it did not answer
+            return out
+        log(f"cleanup rejected: {out[:200]!r}")
+    except Exception as e:
+        log(f"cleanup failed: {e!r}")
+    return text
+
+
+def deepgram_balance(key):
+    """Deepgram credit left as (amount, units), or None. Needs a key allowed to read usage."""
+    h = {"Authorization": f"Token {key}", "User-Agent": "sondar"}
+    try:
+        with urllib.request.urlopen(urllib.request.Request("https://api.deepgram.com/v1/projects", headers=h), timeout=8) as r:
+            pid = json.load(r)["projects"][0]["project_id"]
+        with urllib.request.urlopen(urllib.request.Request(
+                f"https://api.deepgram.com/v1/projects/{pid}/balances", headers=h), timeout=8) as r:
+            b = json.load(r)["balances"][0]
+        return float(b["amount"]), b.get("units", "usd")
+    except Exception as e:
+        log(f"deepgram balance failed: {e!r}")
+        return None
+
+
+def check_deepgram_key(key):
+    req = urllib.request.Request("https://api.deepgram.com/v1/projects",
+                                 headers={"Authorization": f"Token {key}", "User-Agent": "sondar"})
+    try:
+        urllib.request.urlopen(req, timeout=8).close()
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return False, "Key not accepted. Copy it again from the Deepgram console."
+        return True, f"Key saved (Deepgram answered {e.code})."
+    except Exception as e:
+        return False, f"Couldn't check: {e}"
+    bal = deepgram_balance(key)
+    return True, "Key works." + (f" ${bal[0]:,.2f} credit left." if bal else " (This key can't read the balance.)")
+
+
+def check_key(key):
+    """(ok, message) for the Settings window."""
+    req = urllib.request.Request("https://asr.api.speechmatics.com/v2/usage",
+                                 headers={"Authorization": f"Bearer {key}", "User-Agent": "sondar"})
+    try:
+        urllib.request.urlopen(req, timeout=8).close()
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403):
+            return False, "Key not accepted. Copy it again from the Speechmatics portal."
+        return True, f"Key saved (Speechmatics answered {e.code})."
+    except Exception as e:
+        return False, f"Couldn't check: {e}"
+    mins = account_minutes(key)
+    return True, "Key works." + (f" Speechmatics account: {mins:.0f} min used this month." if mins is not None else "")
+
+
+# ---------------------------------------------------------------- the focused text box
+
+NOT_TEXT = ("ListControl", "ListItemControl", "ButtonControl", "MenuItemControl", "TreeItemControl", "TreeControl",
+            "TabItemControl", "ImageControl", "HyperlinkControl", "TitleBarControl", "MenuBarControl",
+            "ToolBarControl", "CheckBoxControl", "RadioButtonControl", "TextControl")
+
+
+def box_snapshot(c):
+    """What the focused box holds right now, to tell afterwards whether the paste landed. None = can't read it."""
+    try:
+        vp = c.GetValuePattern()
+        if vp:
+            return vp.Value
+    except Exception:
+        pass
+    try:
+        return c.GetTextPattern().DocumentRange.GetText(20000)
+    except Exception:
+        return None
+
+
+def focus_info():
+    """(editable, char_before_cursor, snapshot). Unknown apps count as editable; the paste is checked afterwards."""
+    try:
+        import uiautomation as auto
+        with auto.UIAutomationInitializerInThread():
+            c = auto.GetFocusedControl()
+            if c is None:
+                return False, "", None
+            t, cls = c.ControlTypeName, c.ClassName or ""
+            if cls in ("TermControl", "ConsoleWindowClass", "PseudoConsoleWindow"):
+                return True, "", None
+            if cls in ("Progman", "WorkerW", "SysListView32", "Shell_TrayWnd", "DirectUIHWND") and t != "EditControl":
+                return False, "", None
+            # Paste only with positive proof the focus can take text; anything else gets the card.
+            writable = None
+            try:
+                vp = c.GetValuePattern()
+                writable = (not vp.IsReadOnly) if vp else None
+            except Exception:
+                pass
+            has_text = False
+            try:
+                has_text = c.GetTextPattern() is not None
+            except Exception:
+                pass
+            if t in NOT_TEXT or writable is False:
+                editable = False
+            elif t == "EditControl" or writable:
+                editable = True
+            else:
+                editable = t == "DocumentControl" and has_text      # Word, Notepad and other rich editors
+            if not editable:
+                return False, "", None
+            before = ""
+            try:
+                sel = c.GetTextPattern().GetSelection()
+                if sel and sel[0].GetText(-1) == "":
+                    r = sel[0].Clone()
+                    r.MoveEndpointByUnit(auto.TextPatternRangeEndpoint.Start, auto.TextUnit.Character, -1)
+                    before = r.GetText(-1)[-1:]
+            except Exception:
+                pass
+            return True, before, box_snapshot(c)
+    except Exception as e:
+        log(f"focus check failed: {e!r}")
+        return True, "", None
+
+
+def focused_snapshot():
+    try:
+        import uiautomation as auto
+        with auto.UIAutomationInitializerInThread():
+            c = auto.GetFocusedControl()
+            return box_snapshot(c) if c else None
+    except Exception:
+        return None
+
+
+def fit_to_cursor(text, before):
+    """Join cleanly onto what is already in the box: a space after a word, lower case mid-sentence."""
+    if not before or before.isspace() or text.startswith(("\n", ".", ",", "?", "!", ";", ":")):
+        return text
+    if (before.isalnum() or before in ",;") and len(text) > 1 and text[1].islower() and not text.startswith("I "):
+        text = text[0].lower() + text[1:]
+    return " " + text
+
+
+def modifiers_down():
+    return any(keyboard.is_pressed(k) for k in ("ctrl", "left windows", "right windows", "alt", "shift"))
+
+
+def paste(text):
+    """Ctrl+V the text. Returns what the clipboard held before, for the caller to put back once it landed."""
+    while modifiers_down():
+        time.sleep(0.02)
+    try:
+        old = pyperclip.paste()
+    except Exception:
+        old = None
+    pyperclip.copy(text)
+    time.sleep(0.05)
+    keyboard.send("ctrl+v")
+    time.sleep(0.35)
+    return old
+
+
+# ---------------------------------------------------------------- sound + system audio
+
+def make_sounds():
+    """tap.wav: one soft, deep, haptic-like thud for both start and stop. error.wav: two low notes."""
+    import numpy as np
+    sr = 44100
+
+    def write(name, x):
+        path = os.path.join(HOME, f"{name}.wav")
+        if os.path.exists(path):
+            return
+        data = (np.concatenate([x, np.zeros(int(sr * .01))]) * 32767).astype("<i2")
+        with wave.open(path, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(sr)
+            w.writeframes(data.tobytes())
+
+    n = int(sr * .05)
+    t = np.arange(n) / sr
+    thud = np.sin(2 * np.pi * np.cumsum(np.linspace(260, 160, n)) / sr) * np.minimum(1, t / .0015) * np.exp(-t * 80)
+    write("tap", thud / np.abs(thud).max() * .18)
+    parts = []
+    for f, d in ((392, .08), (294, .12)):
+        t = np.arange(int(sr * d)) / sr
+        parts.append((np.sin(2 * np.pi * f * t) + .25 * np.sin(4 * np.pi * f * t)) * np.minimum(1, t / .004) * np.exp(-t * 34) * .16)
+    write("error", np.concatenate(parts))
+
+
+def play(name):
+    name = "tap" if name in ("start", "stop") else name
+    winsound.PlaySound(os.path.join(HOME, f"{name}.wav"), winsound.SND_FILENAME | winsound.SND_ASYNC)
+
+
+class SpeakerMute:
+    """Mutes the speakers while you talk and puts them back exactly as they were."""
+
+    def __init__(self):
+        self.was = None
+
+    def _ep(self):
+        import comtypes
+        from pycaw.pycaw import AudioUtilities
+        comtypes.CoInitialize()
+        return AudioUtilities.GetSpeakers().EndpointVolume
+
+    def on(self):
+        try:
+            ep = self._ep()
+            self.was = ep.GetMute()
+            ep.SetMute(1, None)
+        except Exception as e:
+            log(f"mute failed: {e!r}")
+
+    def off(self):
+        if self.was is None:
+            return
+        try:
+            self._ep().SetMute(self.was, None)
+        except Exception as e:
+            log(f"unmute failed: {e!r}")
+        self.was = None
+
+
+# ---------------------------------------------------------------- the pill (per-pixel alpha window)
+
+class BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD),
+                ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                ("biClrImportant", wt.DWORD)]
+
+
+class BLENDFUNCTION(ctypes.Structure):
+    _fields_ = [("BlendOp", ctypes.c_byte), ("BlendFlags", ctypes.c_byte),
+                ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_byte)]
+
+
+def font(size, bold=False):
+    for name in (("seguisb.ttf", "segoeuib.ttf") if bold else ("segoeui.ttf",)):
+        try:
+            return ImageFont.truetype(os.path.join(os.environ["WINDIR"], "Fonts", name), size)
+        except OSError:
+            continue
+    return ImageFont.load_default()
+
+
+P = 1.35             # the pill (only the pill) is drawn larger than Wispr's; everything else is Wispr size
+CARD_SECONDS = 5
+
+
+class Pill:
+    """The minimal black pill above the taskbar, with what you say in small text above it. Never takes focus.
+
+    Everything is drawn with Pillow at 3x and shown through UpdateLayeredWindow, so edges are smooth and
+    fully transparent pixels let clicks through to the app underneath.
+    """
+    W, H, SS = 470, 240, 3
+    WAVE = [1, 1.2, 1.5, 1.1, 1.3, 1]
+
+    def __init__(self, root, app):
+        self.root, self.app = root, app
+        self.scale = user32.GetDpiForSystem() / 96
+        self.q = queue.Queue()
+        self.state, self.mode, self.live = "idle", "hold", False
+        self.level = 0.0
+        self.toast = None          # (text, kind, until)
+        self.final_words, self.partial_words = "", ""
+        self.started = time.time()
+        self.word_count = 0
+        self.done_until = 0.0
+        self.stopped_at = time.time()
+        self.card = None           # dict(text, until, copied_at)
+        self.buttons = {}
+        self.anim_t0 = time.time()
+        self.top = tk.Toplevel(root)
+        self.top.overrideredirect(True)
+        pw, ph = self.px(self.W), self.px(self.H)
+        wa = wt.RECT()
+        user32.SystemParametersInfoW(48, 0, ctypes.byref(wa), 0)
+        self.x, self.y = (wa.left + wa.right - pw) // 2, wa.bottom - ph
+        self.top.geometry(f"{pw}x{ph}+{self.x}+{self.y}")
+        self.top.update_idletasks()
+        self.hwnd = user32.GetParent(self.top.winfo_id())
+        self.clickable(False)
+        self.top.bind("<Button-1>", self.on_click)
+        self.top.wm_attributes("-topmost", True)
+        self.fonts = {k: font(int(v * self.scale * self.SS), b) for k, (v, b) in
+                      {"s": (11.5, False), "m": (13, False), "b": (12, True), "t": (11.5, False)}.items()}
+        self.render()
+        root.after(33, self.tick)
+
+    def px(self, v):
+        return int(round(v * self.scale))
+
+    def clickable(self, yes):
+        # layered + tool window + no-activate + topmost; click-through unless it has buttons
+        style = 0x80000 | 0x80 | 0x08000000 | 0x8 | (0 if yes else 0x20)
+        user32.SetWindowLongW(self.hwnd, -20, style)
+
+    # thread-safe API -------------------------------------------------
+    def listen(self, mode): self.q.put(("listen", mode))
+    def set_mode(self, mode): self.q.put(("mode", mode))
+    def set_live(self): self.q.put(("live", None))
+    def processing(self): self.q.put(("process", None))
+    def idle(self): self.q.put(("idle", None))
+    def set_level(self, v): self.q.put(("level", v))
+    def message(self, text, kind="info", secs=3.0): self.q.put(("toast", (text, kind, secs)))
+    def show_card(self, text): self.q.put(("card", text))
+    def set_words(self, final, partial): self.q.put(("words", (final, partial)))
+    def pasted(self, n): self.q.put(("done", n))
+
+    # events ------------------------------------------------------------
+    def on_click(self, e):
+        for name, (x0, y0, x1, y1) in self.buttons.items():
+            if x0 <= e.x <= x1 and y0 <= e.y <= y1:
+                if name == "copy" and self.card:
+                    pyperclip.copy(self.card["text"])
+                    self.card["copied_at"] = time.time()
+                elif name == "close":
+                    self.card = None
+                elif name == "cancel":
+                    self.app.cancel(None)
+                elif name == "stop":
+                    self.app.finish()
+                return
+
+    def tick(self):
+        try:
+            while True:
+                op, v = self.q.get_nowait()
+                if op == "listen":
+                    self.state, self.mode, self.live, self.level, self.card = "listen", v, False, 0.0, None
+                    self.anim_t0 = self.started = time.time()
+                    self.final_words, self.partial_words, self.done_until = "", "", 0.0
+                elif op == "mode":
+                    self.mode = v
+                elif op == "live":
+                    self.live = True
+                elif op == "process":
+                    self.state = "process"
+                    self.word_count = len((self.final_words + " " + self.partial_words).split())
+                elif op == "words":
+                    self.final_words, self.partial_words = v
+                elif op == "done":
+                    self.state = "idle"
+                elif op == "idle":
+                    self.state = "idle"
+                elif op == "level":
+                    self.level = 0.85 * self.level + 0.15 * v
+                elif op == "toast":
+                    text, kind, secs = v
+                    self.toast = (text, kind, time.time() + secs)
+                elif op == "card":
+                    self.card = {"text": v, "until": time.time() + CARD_SECONDS, "copied_at": None}
+        except queue.Empty:
+            pass
+        now = time.time()
+        if self.state == "done" and now > self.done_until:
+            self.state = "idle"
+        if self.toast and now > self.toast[2]:
+            self.toast = None
+        if self.card:
+            if self.card["copied_at"] and now - self.card["copied_at"] > 0.8:
+                self.card = None
+            elif self.hovering():
+                self.card["until"] = max(self.card["until"], now + 1)     # hover holds the card open
+            elif now > self.card["until"]:
+                self.card = None
+        self.clickable(bool(self.card))
+        self.render()
+        busy = self.state != "idle" or self.toast or self.card
+        self.root.after(33 if busy else 250, self.tick)
+
+    def hovering(self):
+        p = wt.POINT()
+        user32.GetCursorPos(ctypes.byref(p))
+        return self.x <= p.x <= self.x + self.px(self.W) and self.y + self.px(60) <= p.y <= self.y + self.px(self.H)
+
+    def fullscreen_app(self):
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        r = wt.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(r))
+        sw, sh = user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+        cls = ctypes.create_unicode_buffer(64)
+        user32.GetClassNameW(ctypes.c_void_p(hwnd), cls, 64)
+        return r.left <= 0 and r.top <= 0 and r.right >= sw and r.bottom >= sh and cls.value not in ("Progman", "WorkerW")
+
+    # drawing -------------------------------------------------------------
+    def render(self):
+        k = self.scale * self.SS
+        u = lambda v: v * k
+        img = Image.new("RGBA", (int(u(self.W)), int(u(self.H))), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        self.buttons = {}
+        cx, base = self.W / 2, self.H - 46          # pill bottom, logical px: a little above the taskbar
+        now = time.time()
+
+        def rrect(x0, y0, x1, y1, r, fill, outline=None, width=1):
+            d.rounded_rectangle([u(x0), u(y0), u(x1), u(y1)], radius=u(r), fill=fill,
+                                outline=outline, width=max(1, int(u(width))))
+
+        def button(name, x0, y0, x1, y1):
+            self.buttons[name] = tuple(int(round(v * self.scale)) for v in (x0, y0, x1, y1))
+
+        def bars(x_mid, y_mid, color, frozen=False):
+            for i in range(10):
+                dist = i - 4.5
+                bulge = max(0.15, 1 - dist * dist / 30)
+                if frozen:
+                    h = 3
+                else:
+                    phase = ((now - self.anim_t0) + i * 0.1) % 1 * len(self.WAVE)
+                    wig = self.WAVE[int(phase) % len(self.WAVE)]
+                    amp = min(1.0, self.level * 7)
+                    h = max(2.5, 18 * (0.12 + 0.88 * amp) * bulge * (wig if amp > 0.05 else 1))
+                h *= P
+                x = x_mid + (-19 + i * 4) * P
+                rrect(x, y_mid - h / 2, x + 2 * P, y_mid + h / 2, P, color)
+
+        if self.state == "idle":                     # nothing on screen until you press Ctrl+Win
+            top_of_pill = base
+        else:
+            w, h = 73 * P, 30 * P
+            rrect(cx - w / 2, base - h, cx + w / 2, base, h / 2, (0, 0, 0, 255), (52, 52, 58, 255), 1)
+            if self.state == "listen":
+                bars(cx, base - h / 2, (255, 255, 255, 255) if self.live else (255, 255, 255, 102))
+            else:                                    # sending: the bars rest while the text is polished
+                bars(cx, base - h / 2, (255, 255, 255, 102), frozen=True)
+            top_of_pill = base - h - 6
+            self.draw_transcript(d, u, rrect, cx, top_of_pill)
+            top_of_pill -= 17 + 6
+        if self.card:
+            self.draw_card(d, u, rrect, button, cx, top_of_pill, now)
+        elif self.toast:
+            text, kind = self.toast[0], self.toast[1]
+            f = self.fonts["s"]
+            tw = d.textlength(text, font=f) / u(1)
+            w = min(self.W - 20, tw + 24)
+            border = (238, 106, 106, 255) if kind == "error" else (52, 52, 58, 255)
+            rrect(cx - w / 2, top_of_pill - 24, cx + w / 2, top_of_pill, 12, (0, 0, 0, 240), border, 1)
+            d.text((u(cx), u(top_of_pill - 12)), text, font=f, fill=(240, 240, 244, 255), anchor="mm")
+        self.blit(img)
+
+    def draw_transcript(self, d, u, rrect, cx, bottom):
+        """Your words, small, on one line above the pill: confirmed words white, the rest grey."""
+        fw, pw = self.final_words, self.partial_words
+        full = (fw + " " + pw).strip() if pw else fw
+        if not full:
+            return
+        full = " ".join(full.split()[-6:])          # just the last few words
+        f = self.fonts["t"]
+        tl = lambda t: d.textlength(t, font=f) / u(1)
+        room, cut = 220, 0
+        while cut < len(full) and tl("\u2026" + full[cut:]) > room:
+            cut += max(1, (len(full) - cut) // 30)
+        shown = ("\u2026" if cut else "") + full[cut:]
+        w = tl(shown) + 14
+        rrect(cx - w / 2, bottom - 17, cx + w / 2, bottom, 8.5, (0, 0, 0, 210))
+        n_white = max(0, len(fw) - cut) + (1 if cut else 0)
+        a, b = shown[:n_white], shown[n_white:]
+        x = cx - w / 2 + 7
+        d.text((u(x), u(bottom - 8.5)), a, font=f, fill=(255, 255, 255, 255), anchor="lm")
+        d.text((u(x + tl(a)), u(bottom - 8.5)), b, font=f, fill=(150, 150, 160, 255), anchor="lm")
+
+    def wrap(self, d, text, f, width):
+        lines = []
+        for para in text.split("\n"):
+            cur = ""
+            for word in para.split(" "):
+                trial = (cur + " " + word).strip()
+                if d.textlength(trial, font=f) <= width or not cur:
+                    cur = trial
+                else:
+                    lines.append(cur)
+                    cur = word
+            lines.append(cur)
+        return lines
+
+    def draw_card(self, d, u, rrect, button, cx, bottom, now):
+        """Wispr-size card: the text, a Copy button, and an X whose ring runs down the 5 seconds."""
+        c, f = self.card, self.fonts["m"]
+        w, pad, lh = 300, 12, 18
+        x0, x1 = cx - w / 2, cx + w / 2
+        lines = self.wrap(d, c["text"], f, u(w - 2 * pad - 30))
+        shown = lines[:2]
+        if len(lines) > 2:
+            shown[-1] = shown[-1].rstrip(" .,") + "\u2026"
+        h = pad + len(shown) * lh + 10 + 26 + pad
+        y0 = bottom - h
+        rrect(x0, y0, x1, bottom, 14, (12, 12, 14, 250), (52, 52, 58, 255), 1)
+        y = y0 + pad
+        for line in shown:
+            d.text((u(x0 + pad), u(y)), line, font=f, fill=(234, 234, 238, 255))
+            y += lh
+        # close button with the countdown ring
+        rx, ry, r = x1 - pad - 10, y0 + pad + 9, 10
+        frac = max(0.0, min(1.0, (c["until"] - now) / CARD_SECONDS))
+        d.ellipse([u(rx - r), u(ry - r), u(rx + r), u(ry + r)], outline=(255, 255, 255, 40), width=int(u(1.6)))
+        if frac > 0:
+            d.arc([u(rx - r), u(ry - r), u(rx + r), u(ry + r)], -90, -90 + 360 * frac,
+                  fill=(220, 220, 228, 255), width=int(u(1.6)))
+        for k in (-1, 1):
+            d.line([u(rx - 3.5), u(ry - 3.5 * k), u(rx + 3.5), u(ry + 3.5 * k)], fill=(220, 220, 228, 255),
+                   width=int(u(1.4)))
+        button("close", rx - r - 3, ry - r - 3, rx + r + 3, ry + r + 3)
+        # copy
+        copied = c["copied_at"] is not None
+        bw, by = 64, bottom - pad - 26
+        rrect(x1 - pad - bw, by, x1 - pad, by + 26, 8, (34, 197, 94, 255) if copied else (255, 255, 255, 255))
+        d.text((u(x1 - pad - bw / 2), u(by + 13)), "Copied" if copied else "Copy", font=self.fonts["b"],
+               fill=(255, 255, 255, 255) if copied else (17, 17, 17, 255), anchor="mm")
+        button("copy", x1 - pad - bw, by, x1 - pad, by + 26)
+
+    def blit(self, img):
+        img = img.resize((self.px(self.W), self.px(self.H)), Image.LANCZOS)
+        r, g, b, a = img.split()
+        r, g, b = (ImageChops.multiply(ch, a) for ch in (r, g, b))       # premultiplied alpha
+        data = Image.merge("RGBA", (r, g, b, a)).tobytes("raw", "BGRA")
+        w, h = img.size
+        bmi = BITMAPINFOHEADER(ctypes.sizeof(BITMAPINFOHEADER), w, -h, 1, 32, 0, 0, 0, 0, 0, 0)
+        screen = user32.GetDC(None)
+        mem = gdi32.CreateCompatibleDC(screen)
+        bits = ctypes.c_void_p()
+        hbmp = gdi32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        ctypes.memmove(bits, data, len(data))
+        old = gdi32.SelectObject(mem, hbmp)
+        blend = BLENDFUNCTION(0, 0, 255, 1)
+        user32.UpdateLayeredWindow(self.hwnd, screen, ctypes.byref(wt.POINT(self.x, self.y)), ctypes.byref(wt.SIZE(w, h)),
+                                   mem, ctypes.byref(wt.POINT(0, 0)), 0, ctypes.byref(blend), 2)
+        gdi32.SelectObject(mem, old)
+        gdi32.DeleteObject(hbmp)
+        gdi32.DeleteDC(mem)
+        user32.ReleaseDC(None, screen)
+
+
+# ---------------------------------------------------------------- dictation sessions + keys
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.loop = asyncio.new_event_loop()
+        threading.Thread(target=self.loop.run_forever, daemon=True).start()
+        self.pill = Pill(root, self)
+        self.mute = SpeakerMute()
+        self.lock = threading.RLock()
+        self.state = "idle"        # idle | hold | tapwait | free | busy
+        self.held = set()
+        self.press_t = 0.0
+        self.lock_t = 0.0
+        self.task = None
+        self.chunks = None
+        self.cancelled = False
+        self.last_text = ""
+        self.injecting = False
+        self.account_min = None    # Speechmatics account minutes this month, for the tray menu
+        self.deepgram_bal = None   # Deepgram (amount, units)
+        self.icon = None
+
+    # keys --------------------------------------------------------------
+    def on_key(self, e):
+        if self.injecting or e.name is None or e.scan_code < 0:
+            return                                          # our own Start-menu blocker key (VK 0xE8), not the user
+        name = e.name.lower()
+        mod = "ctrl" if "ctrl" in name else "win" if "windows" in name else None
+        with self.lock:
+            if e.event_type == "down":
+                if mod:
+                    was = self.held == {"ctrl", "win"}
+                    self.held.add(mod)
+                    if self.held == {"ctrl", "win"} and not was:
+                        self.combo_down()
+                elif self.state == "free" and self.held == {"ctrl", "win"} and time.time() - self.press_t < 0.3:
+                    self.cancel(None)                       # Ctrl+Win+<key> is someone else's shortcut
+                elif name == "esc" and self.state == "free":
+                    self.cancel(None)
+            elif mod:
+                was = self.held == {"ctrl", "win"}
+                self.held.discard(mod)
+                if was:
+                    self.combo_up()
+
+    def suppress_start_menu(self):
+        # Releasing Win with no other key between opens Start; an unassigned key press stops that.
+        self.injecting = True
+        user32.keybd_event(0xE8, 0, 0, 0)
+        user32.keybd_event(0xE8, 0, 2, 0)
+        self.injecting = False
+
+    def combo_down(self):
+        """Ctrl+Win starts, Ctrl+Win again stops and pastes."""
+        self.suppress_start_menu()
+        now = time.time()
+        if self.state == "idle":
+            self.press_t = now
+            self.start("free")
+        elif self.state == "free" and now - self.press_t > 0.4:     # ignore a bounce right after starting
+            self.finish()
+
+    def combo_up(self):
+        pass
+
+    def paste_last(self):
+        if self.last_text:
+            threading.Thread(target=self.deliver, args=(self.last_text,), daemon=True).start()
+        else:
+            self.pill.message("Nothing dictated yet")
+
+    # usage -------------------------------------------------------------
+    def refresh_usage(self, delay=0, then=None):
+        """Ask Speechmatics / Deepgram for fresh numbers; `then` runs (on the UI thread) when they are in."""
+        def work():
+            time.sleep(delay)
+            keys = load_keys()
+            if keys["speechmatics"]:
+                mins = account_minutes(keys["speechmatics"])
+                if mins is not None:
+                    self.account_min = mins
+            if keys["deepgram"]:
+                self.deepgram_bal = deepgram_balance(keys["deepgram"])
+            if then:
+                self.root.after(0, then)
+        threading.Thread(target=work, daemon=True).start()
+
+    # sessions ----------------------------------------------------------
+    def start(self, mode):
+        keys, engine = load_keys(), load_settings()["engine"]
+        if not keys[engine]:
+            self.pill.message(f"Add your {ENGINES[engine]} key in Settings", "error", 4)
+            self.root.after(0, open_settings, self.root, self)
+            return
+        self.state, self.cancelled = mode, False
+        self.chunks = asyncio.Queue()
+        play("start")
+        self.pill.listen(mode)
+        self.task = asyncio.run_coroutine_threadsafe(self.run(self.chunks, keys), self.loop)
+
+    def finish(self):
+        with self.lock:
+            if self.state not in ("hold", "free", "tapwait"):
+                return
+            self.state = "busy"
+            self.loop.call_soon_threadsafe(self.chunks.put_nowait, None)
+
+    def cancel(self, message, quiet=False):
+        with self.lock:
+            if self.state not in ("hold", "free", "tapwait"):
+                return
+            self.state, self.cancelled = "busy", True
+            self.loop.call_soon_threadsafe(self.chunks.put_nowait, None)
+        if message:
+            self.pill.message(message, "info", 3 if quiet else 1.5)
+
+    async def run(self, chunks, keys):
+        settings = load_settings()
+        live = {"on": True, "heard": 0.0, "seconds": 0.0}
+        started = time.time()
+
+        def on_audio(data, frames, t, status):
+            if not live["on"]:
+                return
+            samples = array.array("h", bytes(data))
+            lv = math.sqrt(sum(s * s for s in samples[::4]) / max(1, len(samples[::4]))) / 32768
+            live["heard"] = max(live["heard"], lv)
+            live["seconds"] += frames / RATE
+            self.pill.set_level(lv)
+            self.loop.call_soon_threadsafe(chunks.put_nowait, bytes(data))
+
+        async def guard():
+            warned = False
+            while live["on"]:
+                await asyncio.sleep(0.5)
+                if not warned and time.time() - started > 3 and live["heard"] < 0.002:
+                    warned = True
+                    self.pill.message("No sound from the mic.", "error", 4)
+                if time.time() - started > MAX_SECONDS:
+                    self.finish()
+
+        text, error = "", None
+        mute_timer = self.loop.call_later(0.25, self.mute.on)        # after the start click has played
+        g = asyncio.create_task(guard())
+        try:
+            with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=640,
+                                   device=mic_index(settings["mic"]), callback=on_audio):
+                # Audio is queued from the first moment, so words said while connecting are kept.
+                engine = settings["engine"]
+                text = await transcribe_with(engine)(keys[engine], settings, chunks, self.pill.set_words,
+                                                     self.pill.set_live)
+        except Exception as e:
+            error = e
+        live["on"] = False
+        g.cancel()
+        mute_timer.cancel()
+        self.mute.off()
+        add_usage(live["seconds"])
+        if error:
+            log(f"error: {error!r}")
+            play("error")
+            self.pill.idle()
+            self.pill.message(friendly(error, settings["engine"]), "error", 5)
+        elif self.cancelled:
+            play("stop")
+            self.pill.idle()
+        elif not text:
+            play("stop")
+            self.pill.idle()
+        else:
+            play("stop")
+            self.pill.processing()
+            final = await asyncio.to_thread(cleanup, text, keys, settings)
+            self.last_text = final
+            await asyncio.to_thread(self.deliver, final)
+        with self.lock:
+            self.state = "idle"
+        self.refresh_usage(delay=5)
+
+    def deliver(self, text):
+        """Paste into the focused box, then check it really landed. If not, the card shows the text."""
+        while modifiers_down():
+            time.sleep(0.02)
+        editable, before, snap = focus_info()
+        if editable:
+            old = paste(fit_to_cursor(text, before))
+            after = focused_snapshot() if snap is not None else None
+            if snap is None or after is None or after != snap:
+                if old is not None:
+                    pyperclip.copy(old)                     # landed: give the clipboard back
+                self.pill.pasted(len(text.split()))
+                log(f"pasted {len(text)} chars")
+                return
+            log("paste did not land: showed card")
+        else:
+            log("no text box: showed card")
+        pyperclip.copy(text)
+        self.pill.idle()
+        self.pill.show_card(text)
+
+
+# ---------------------------------------------------------------- settings window, tray, startup
+
+def shortcut(path, args=""):
+    """A Windows shortcut that starts Sondar: the .exe when released, pythonw + this script when run from source."""
+    if FROZEN:
+        target, arguments, icon = sys.executable, args, sys.executable
+    else:
+        target = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        arguments, icon = f'"{os.path.abspath(__file__)}" {args}'.strip(), ICON_FILE
+    ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{path}');"
+          f"$s.TargetPath='{target}';$s.Arguments='{arguments.replace(chr(39), chr(39) * 2)}';"
+          f"$s.WorkingDirectory='{os.path.dirname(target)}';$s.IconLocation='{icon}';$s.Save()")
+    subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=0x08000000, check=False)
+
+
+def make_icon():
+    return Image.open(os.path.join(ASSETS, "icon.png"))
+
+
+
+_settings_win = None
+
+
+FREE_MINUTES = 1200     # Speechmatics free plan: 20 h of real-time transcription a month, resets on the 1st
+
+
+def minutes_left(app):
+    """Free real-time minutes left this month: the account's count if Speechmatics reports it, else this PC's."""
+    used = month_minutes()
+    if app and app.account_min is not None:
+        used = max(used, app.account_min)
+    return max(0, FREE_MINUTES - used)
+
+
+def credits_line(app, engine=None):
+    engine = engine or load_settings()["engine"]
+    if engine == "deepgram":
+        bal = app.deepgram_bal if app else None
+        if not bal:
+            return "Deepgram credit: checking..." if load_keys()["deepgram"] else "Deepgram credit: add a key"
+        return f"${bal[0]:,.2f} Deepgram credit left"
+    return f"{minutes_left(app):,.0f} of {FREE_MINUTES:,} free Speechmatics minutes left this month"
+
+
+def mask(key):
+    """abcd******xyz: enough to recognise the key, never the whole of it."""
+    return key[:4] + "*" * 6 + key[-3:] if len(key) > 8 else "*" * len(key)
+
+
+def key_entry(parent, key, width):
+    """Shows the masked key. Typing or pasting replaces it; left alone, the saved key is kept."""
+    e = ttk.Entry(parent, width=width, font=("Segoe UI", 10))
+    shown = mask(key)
+    e.insert(0, shown)
+    e.bind("<FocusIn>", lambda ev: e.select_range(0, "end"))
+    e.real = lambda: key if e.get().strip() == shown else e.get().strip()
+    return e
+
+
+def open_settings(root, app=None):
+    global _settings_win
+    if _settings_win is not None and _settings_win.winfo_exists():
+        _settings_win.deiconify()
+        _settings_win.lift()
+        _settings_win.focus_force()
+        return
+    keys, s = load_keys(), load_settings()
+    win = _settings_win = tk.Toplevel(root)
+    win.title("Sondar")
+    win.configure(bg="#f3f3f3")
+    win.resizable(False, False)
+    try:
+        win.iconbitmap(ICON_FILE)
+    except tk.TclError:
+        pass
+    ttk.Style(win).theme_use("vista")
+    F, FB, FS = ("Segoe UI", 10), ("Segoe UI Semibold", 10), ("Segoe UI", 9)
+    body = tk.Frame(win, bg="#f3f3f3", padx=22, pady=18)
+    body.pack(fill="both")
+
+    def field(title, hint=None):
+        tk.Label(body, text=title, font=FB, bg="#f3f3f3", fg="#1a1a1a").pack(anchor="w", pady=(10, 2))
+        if hint:
+            tk.Label(body, text=hint, font=FS, bg="#f3f3f3", fg="#6b6b6b").pack(anchor="w", pady=(0, 4))
+
+    tk.Label(body, text="Speech engine", font=FB, bg="#f3f3f3", fg="#1a1a1a").pack(anchor="w", pady=(10, 2))
+    v_engine = tk.StringVar(value=s["engine"])
+    erow = tk.Frame(body, bg="#f3f3f3")
+    erow.pack(anchor="w")
+    credit = tk.Label(body, text="", font=FS, bg="#f3f3f3", fg="#6b6b6b")
+    row = tk.Frame(body, bg="#f3f3f3")
+    entries = {name: key_entry(row, keys[name], 44) for name in ENGINES}
+    status = tk.Label(body, text="", font=FS, bg="#f3f3f3", fg="#6b6b6b", wraplength=440, justify="left")
+
+    def show_engine():
+        eng = v_engine.get()
+        for name, e in entries.items():
+            e.pack_forget()
+        entries[eng].pack(side="left", fill="x", expand=True)
+        credit.configure(text=credits_line(app, eng))
+        if app:                                    # fresh numbers every time Settings opens or the engine changes
+            app.refresh_usage(then=lambda: win.winfo_exists() and v_engine.get() == eng
+                              and credit.configure(text=credits_line(app, eng)))
+        status.configure(text="")
+
+    for name, label in ENGINES.items():
+        ttk.Radiobutton(erow, text=label, value=name, variable=v_engine, command=show_engine).pack(side="left", padx=(0, 14))
+    tk.Label(body, text="Key", font=FB, bg="#f3f3f3", fg="#1a1a1a").pack(anchor="w", pady=(10, 0))
+    credit.pack(anchor="w", pady=(0, 4))
+    row.pack(fill="x")
+
+    def test():
+        status.configure(text="Checking...", fg="#6b6b6b")
+        eng, key = v_engine.get(), entries[v_engine.get()].real()
+
+        def work():
+            ok, msg = (check_deepgram_key if eng == "deepgram" else check_key)(key)
+            win.after(0, lambda: status.configure(text=msg, fg="#0f7b0f" if ok else "#c42b1c"))
+        threading.Thread(target=work, daemon=True).start()
+
+    ttk.Button(row, text="Test", command=test, width=6).pack(side="right", padx=(6, 0))
+    status.pack(anchor="w")
+    show_engine()
+
+    field("Groq key (optional)", "Cleans up um/uh and fixes grammar before pasting.")
+    gq = key_entry(body, keys.get("groq", ""), 52)
+    gq.pack(anchor="w", fill="x")
+
+    field("Microphone")
+    mics = ["Windows default"] + microphones()
+    v_mic = tk.StringVar(value=s["mic"] if s["mic"] in mics else "Windows default")
+    ttk.Combobox(body, textvariable=v_mic, values=mics, state="readonly", width=50, font=F).pack(anchor="w", fill="x")
+
+    def save():
+        save_json(KEYS_FILE, {**{n: e.real() for n, e in entries.items()}, "groq": gq.real()})
+        save_json(SETTINGS_FILE, {**load_settings(), "engine": v_engine.get(),
+                                  "mic": "" if v_mic.get() == "Windows default" else v_mic.get()})
+        if app:
+            app.refresh_usage()
+        win.destroy()
+
+    btns = tk.Frame(body, bg="#f3f3f3")
+    btns.pack(fill="x", pady=(16, 0))
+    ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
+    ttk.Button(btns, text="Save", command=save).pack(side="right", padx=(0, 8))
+    win.bind("<Escape>", lambda e: win.destroy())
+    win.bind("<Return>", lambda e: save())
+    win.update_idletasks()
+    win.geometry(f"+{(win.winfo_screenwidth() - win.winfo_width()) // 2}+{(win.winfo_screenheight() - win.winfo_height()) // 3}")
+    win.attributes("-topmost", True)
+    win.lift()
+    win.focus_force()
+    win.after(300, lambda: win.attributes("-topmost", False))
+    entries[v_engine.get()].focus_set()
+
+
+def start_tray(root, app, ui_q):
+    import pystray
+
+    def pick_mic(name):
+        return lambda icon, item: save_json(SETTINGS_FILE, {**load_settings(), "mic": name})
+
+    def mic_items():
+        yield pystray.MenuItem("Windows default", pick_mic(""), checked=lambda i: not load_settings()["mic"], radio=True)
+        for n in microphones():
+            yield pystray.MenuItem(n, pick_mic(n), checked=lambda i, n=n: load_settings()["mic"] == n, radio=True)
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Microphone", pystray.Menu(mic_items)),
+        pystray.MenuItem("Settings", lambda: ui_q.put("settings"), default=True),
+        pystray.MenuItem("Quit", lambda: ui_q.put("quit")),
+    )
+    icon = pystray.Icon("Sondar", make_icon(), "Sondar - Ctrl+Win to talk", menu)
+    threading.Thread(target=icon.run, daemon=True).start()
+    return icon
+
+
+# ---------------------------------------------------------------- entry
+
+def test_file(path):
+    async def main():
+        chunks = asyncio.Queue()
+        with wave.open(path) as w:
+            assert w.getframerate() == RATE and w.getnchannels() == 1 and w.getsampwidth() == 2, "need 16 kHz mono 16-bit"
+            frames = w.readframes(w.getnframes())
+        for i in range(0, len(frames), RATE // 5):
+            chunks.put_nowait(frames[i:i + RATE // 5])
+        chunks.put_nowait(None)
+        keys, settings = load_keys(), load_settings()
+        t0 = time.time()
+        if "--engine" in sys.argv:
+            settings["engine"] = sys.argv[sys.argv.index("--engine") + 1]
+        raw = await transcribe_with(settings["engine"])(keys[settings["engine"]], settings, chunks, lambda f, p: None)
+        t1 = time.time()
+        print(f"RAW ({settings['engine']}):", raw, f"({t1 - t0:.1f}s)")
+        print("CLEANED:", cleanup(raw, keys, settings), f"({time.time() - t1:.1f}s)")
+    asyncio.run(main())
+
+
+def main():
+    if "--test" in sys.argv:
+        return test_file(sys.argv[sys.argv.index("--test") + 1])
+    kernel32.CreateMutexW(None, False, "SondarSingleInstance")
+    if kernel32.GetLastError() == 183:                    # already running
+        if "--settings" in sys.argv:
+            open(OPEN_SETTINGS_FLAG, "w").close()        # the running copy picks this up
+        return
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        pass
+    make_sounds()
+    if not os.path.exists(SETTINGS_FILE):
+        save_json(SETTINGS_FILE, DEFAULTS)
+    if not os.path.exists(STARTUP_LNK):
+        threading.Thread(target=shortcut, args=(STARTUP_LNK,), daemon=True).start()
+    if not os.path.exists(STARTMENU_LNK):
+        threading.Thread(target=shortcut, args=(STARTMENU_LNK, "--settings"), daemon=True).start()
+    root = tk.Tk()
+    root.withdraw()
+    app = App(root)
+    ui_q = queue.Queue()
+    app.icon = start_tray(root, app, ui_q)
+    keyboard.hook(app.on_key)
+    keyboard.add_hotkey("alt+shift+z", app.paste_last, suppress=True)
+
+    def poll():
+        while not ui_q.empty():
+            op = ui_q.get()
+            if op == "settings":
+                open_settings(root, app)
+            elif op == "quit":
+                app.icon.stop()
+                root.quit()
+                return
+        if os.path.exists(OPEN_SETTINGS_FLAG):
+            os.remove(OPEN_SETTINGS_FLAG)
+            open_settings(root, app)
+        root.after(300, poll)
+
+    if "--settings" in sys.argv or not load_keys()[load_settings()["engine"]]:
+        root.after(200, open_settings, root, app)
+    root.after(300, poll)
+    log("started")
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

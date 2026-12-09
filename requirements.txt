@@ -1,0 +1,10 @@
+keyboard>=0.13.5
+pyperclip>=1.8
+sounddevice>=0.4
+numpy>=1.26
+pillow>=10.0
+websockets>=14.0
+pystray>=0.19
+uiautomation>=2.0
+pycaw>=20240210
+comtypes>=1.2

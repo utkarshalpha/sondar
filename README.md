@@ -2,11 +2,31 @@
 
 <h1 align="center">Sondar</h1>
 
-<p align="center">Fast, accurate voice typing for Windows. Press a key, talk, press it again, and clean text lands where your cursor is.</p>
+<p align="center"><b>A free, open-source Wispr Flow alternative for Windows.</b><br>Press Ctrl+Win, talk, press it again, and clean text lands wherever your cursor is.</p>
 
-<p align="center">Open source · MIT license · Windows 10/11</p>
+<p align="center">
+  <a href="../../releases/latest"><b>⬇ Download Sondar.exe</b></a> ·
+  Open source (MIT) · Windows 10/11 · No account · No word limits
+</p>
 
 ---
+
+## Why Sondar
+
+| | **Sondar** | Wispr Flow |
+|---|---|---|
+| Price | **Free**, open source | Free up to 2,000 words/week; Pro $12–15/month |
+| Word limit | **None.** You use your own speech key | 2,000 words/week on the free plan |
+| Account | **Not needed** | Required |
+| Source code | **Open (MIT)** | Closed |
+| Where your voice goes | Straight to the speech engine you pick; Sondar has no server | Wispr's cloud |
+| Speech engine | **Your choice:** Deepgram Nova-3 or Speechmatics | Wispr's own |
+| AI cleanup (um/uh, "no wait, I mean…") | Optional, with a free Groq key | Built in |
+| Platforms | Windows | Mac, Windows, iPhone |
+
+Wispr Flow does more (per-app tone, snippets, team features, mobile). Sondar does the core well: talk, and clean text appears where you type, for free.
+
+**Cost in practice:** Speechmatics' free plan includes 20 hours of real-time transcription every month, which is more than most people dictate. Deepgram is pay-as-you-go and gives new accounts free credit.
 
 ## How it works
 
@@ -59,6 +79,12 @@ python sondar.py --test some.wav --engine deepgram
 
 Audio goes straight from your PC to the speech engine you chose, and (if you added a Groq key) the text goes to Groq for cleanup. Sondar has no server of its own and collects nothing.
 
+## Contributing
+
+Issues and pull requests are welcome. If Sondar saves you a subscription, a ⭐ helps other people find it.
+
 ## License
 
 [MIT](LICENSE) © 2026 Utkarsh Tiwari
+
+Sondar is an independent project and is not affiliated with or endorsed by Wispr. "Wispr Flow" is a trademark of its owner, used here only to describe what Sondar is an alternative to.

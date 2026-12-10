@@ -24,6 +24,7 @@ import re
 import subprocess
 import sys
 import threading
+import traceback
 import time
 import tkinter as tk
 import urllib.parse
@@ -652,6 +653,16 @@ class Pill:
                 return
 
     def tick(self):
+        """Draw one frame. Whatever happens, the next frame is always scheduled: one bad frame must never
+        leave Sondar recording with no pill on screen."""
+        try:
+            self._tick()
+        except Exception:
+            log("pill frame failed: " + traceback.format_exc())
+        busy = self.state != "idle" or self.toast or self.card
+        self.root.after(33 if busy else 250, self.tick)
+
+    def _tick(self):
         try:
             while True:
                 op, v = self.q.get_nowait()
@@ -695,8 +706,6 @@ class Pill:
                 self.card = None
         self.clickable(bool(self.card))
         self.render()
-        busy = self.state != "idle" or self.toast or self.card
-        self.root.after(33 if busy else 250, self.tick)
 
     def hovering(self):
         p = wt.POINT()
@@ -851,6 +860,14 @@ class Pill:
         mem = gdi32.CreateCompatibleDC(screen)
         bits = ctypes.c_void_p()
         hbmp = gdi32.CreateDIBSection(mem, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+        if not (screen and mem and hbmp and bits.value):      # locked screen or sleep: no surface this frame
+            if hbmp:
+                gdi32.DeleteObject(hbmp)
+            if mem:
+                gdi32.DeleteDC(mem)
+            if screen:
+                user32.ReleaseDC(None, screen)
+            return
         ctypes.memmove(bits, data, len(data))
         old = gdi32.SelectObject(mem, hbmp)
         blend = BLENDFUNCTION(0, 0, 255, 1)
@@ -1283,6 +1300,7 @@ def main():
     if not os.path.exists(STARTMENU_LNK):
         threading.Thread(target=shortcut, args=(STARTMENU_LNK, "--settings"), daemon=True).start()
     root = tk.Tk()
+    root.report_callback_exception = lambda *exc: log("UI error: " + "".join(traceback.format_exception(*exc)))
     root.withdraw()
     app = App(root)
     ui_q = queue.Queue()

@@ -602,12 +602,11 @@ class Pill:
         self.anim_t0 = time.time()
         self.top = tk.Toplevel(root)
         self.top.overrideredirect(True)
-        pw, ph = self.px(self.W), self.px(self.H)
-        wa = wt.RECT()
-        user32.SystemParametersInfoW(48, 0, ctypes.byref(wa), 0)
-        self.x, self.y = (wa.left + wa.right - pw) // 2, wa.bottom - ph
-        self.top.geometry(f"{pw}x{ph}+{self.x}+{self.y}")
+        self.x = self.y = 0
+        self.place()
         self.top.update_idletasks()
+        self.last_frame = time.time()      # the watchdog's heartbeat
+        self.last_place = time.time()
         self.hwnd = user32.GetParent(self.top.winfo_id())
         self.clickable(False)
         self.top.bind("<Button-1>", self.on_click)
@@ -616,6 +615,21 @@ class Pill:
                       {"s": (11.5, False), "m": (13, False), "b": (12, True), "t": (11.5, False)}.items()}
         self.render()
         root.after(33, self.tick)
+
+    def place(self):
+        """Bottom-centre of the work area. Re-run every few seconds, so a moved taskbar, a new resolution or an
+        unplugged monitor never leaves the pill off screen."""
+        pw, ph = self.px(self.W), self.px(self.H)
+        wa = wt.RECT()
+        user32.SystemParametersInfoW(48, 0, ctypes.byref(wa), 0)
+        x, y = (wa.left + wa.right - pw) // 2, wa.bottom - ph
+        if (x, y) != (self.x, self.y):
+            self.x, self.y = x, y
+            self.top.geometry(f"{pw}x{ph}+{x}+{y}")
+
+    def bring_to_top(self):
+        """Windows can drop 'always on top' after sleep or when other apps claim it: take it back, without focus."""
+        user32.SetWindowPos(ctypes.c_void_p(self.hwnd), ctypes.c_void_p(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
 
     def px(self, v):
         return int(round(v * self.scale))
@@ -663,12 +677,18 @@ class Pill:
         self.root.after(33 if busy else 250, self.tick)
 
     def _tick(self):
+        self.last_frame = time.time()
+        if self.state == "idle" and self.last_frame - self.last_place > 3:
+            self.last_place = self.last_frame
+            self.place()
         try:
             while True:
                 op, v = self.q.get_nowait()
                 if op == "listen":
                     self.state, self.mode, self.live, self.level, self.card = "listen", v, False, 0.0, None
                     self.anim_t0 = self.started = time.time()
+                    self.place()
+                    self.bring_to_top()
                     self.final_words, self.partial_words, self.done_until = "", "", 0.0
                 elif op == "mode":
                     self.mode = v
@@ -898,6 +918,7 @@ class App:
         self.cancelled = False
         self.last_text = ""
         self.injecting = False
+        self.hook_beat = time.time()
         self.account_min = None    # Speechmatics account minutes this month, for the tray menu
         self.deepgram_bal = None   # Deepgram (amount, units)
         self.icon = None
@@ -905,7 +926,8 @@ class App:
     # keys --------------------------------------------------------------
     def on_key(self, e):
         if self.injecting or e.name is None or e.scan_code < 0:
-            return                                          # our own Start-menu blocker key (VK 0xE8), not the user
+            self.hook_beat = time.time()                    # our own invisible key (VK 0xE8): the hook is alive
+            return
         name = e.name.lower()
         mod = "ctrl" if "ctrl" in name else "win" if "windows" in name else None
         with self.lock:
@@ -1079,6 +1101,67 @@ class App:
         pyperclip.copy(text)
         self.pill.idle()
         self.pill.show_card(text)
+
+
+# ---------------------------------------------------------------- watchdog
+
+def relaunch():
+    """Start a fresh Sondar and leave. The new copy waits for this one's single-instance lock to free up."""
+    if FROZEN:
+        cmd = [sys.executable, "--restart"]
+    else:
+        cmd = [os.path.join(os.path.dirname(sys.executable), "pythonw.exe"), os.path.abspath(__file__), "--restart"]
+    subprocess.Popen(cmd, creationflags=0x00000008 | 0x00000200)      # detached, own process group
+    os._exit(0)
+
+
+def hook_alive(app, wait=1.5):
+    """Send an invisible, unassigned key (VK 0xE8) and see whether our keyboard hook hears it. Windows silently
+    removes a hook that once answered too slowly (a busy or just-woken PC), and then Ctrl+Win does nothing."""
+    before = app.hook_beat
+    user32.keybd_event(0xE8, 0, 0, 0)
+    user32.keybd_event(0xE8, 0, 2, 0)
+    end = time.time() + wait
+    while time.time() < end:
+        if app.hook_beat > before:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def watchdog(app, check=3.0, frozen_after=10.0, hook_every=30.0):
+    """Restart Sondar if the pill stops drawing for 10 s, or if the keyboard hook has died, while the PC is
+    awake. Never mid-dictation (unless frozen a full minute), and a gap caused by sleep is not counted."""
+    last_check = last_hook = time.time()
+    while True:
+        time.sleep(check)
+        now = time.time()
+        slept = now - last_check > check * 2.5          # the PC was asleep: the gap is not a freeze
+        last_check = now
+        if slept:
+            app.pill.last_frame = now
+            continue
+        frozen = now - app.pill.last_frame
+        if frozen > frozen_after and (app.state == "idle" or frozen > 60):
+            log(f"pill frozen for {frozen:.0f}s: restarting Sondar")
+            relaunch()
+        if app.state == "idle" and now - last_hook > hook_every:
+            last_hook = now
+            if not hook_alive(app) and not hook_alive(app):        # two misses in a row, to be sure
+                log("keyboard hook lost: restarting Sondar")
+                relaunch()
+
+
+def wait_for_lock(name, seconds=15):
+    """Used after a restart: wait until the old copy has let go of the single-instance lock."""
+    end = time.time() + seconds
+    while time.time() < end:
+        h = kernel32.CreateMutexW(None, False, name)
+        if kernel32.GetLastError() != 183:
+            return True
+        kernel32.CloseHandle(h)
+        time.sleep(0.3)
+    return False
 
 
 # ---------------------------------------------------------------- settings window, tray, startup
@@ -1283,8 +1366,12 @@ def test_file(path):
 def main():
     if "--test" in sys.argv:
         return test_file(sys.argv[sys.argv.index("--test") + 1])
-    kernel32.CreateMutexW(None, False, "SondarSingleInstance")
-    if kernel32.GetLastError() == 183:                    # already running
+    if "--restart" in sys.argv:
+        if not wait_for_lock("SondarSingleInstance"):
+            return
+    else:
+        kernel32.CreateMutexW(None, False, "SondarSingleInstance")
+    if "--restart" not in sys.argv and kernel32.GetLastError() == 183:      # already running
         if "--settings" in sys.argv:
             open(OPEN_SETTINGS_FLAG, "w").close()        # the running copy picks this up
         return
@@ -1325,7 +1412,8 @@ def main():
     if "--settings" in sys.argv or not load_keys()[load_settings()["engine"]]:
         root.after(200, open_settings, root, app)
     root.after(300, poll)
-    log("started")
+    threading.Thread(target=watchdog, args=(app,), daemon=True).start()
+    log("restarted after a freeze" if "--restart" in sys.argv else "started")
     root.mainloop()
 
 

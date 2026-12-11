@@ -91,7 +91,7 @@ FORMAL_PROMPT = """You are the rewriting step of a voice-typing app. The user sp
 Keep what they meant:
 - The same kind of message: a request stays a request, a question stays a question, an update stays an update, agreement stays agreement. Same people addressed; write as the speaker, in first person.
 - Every fact, name, number, date, deadline and reason they gave, and how sure they were ("hopefully by Friday" stays hopeful).
-- If they greet or address people ("hi team", "Priya,"), keep that. Otherwise add no greeting, sign-off, apology, thanks or detail they did not say. If they ask for an email, add only a short greeting and sign-off, with no invented names.
+- If they greet or address people by name or as a group ("hi team", "Priya,"), keep that; a casual "guys", "bhai" or "yaar" is not a greeting, so drop it. Add no greeting, sign-off, apology, thanks or detail they did not say. Keep counts exact ("three times" stays three). If they ask for an email, add only a short greeting and sign-off, with no invented names.
 - Turn rude, angry or blunt words into firm, courteous ones without losing the point or the urgency.
 
 Shape:
@@ -380,28 +380,49 @@ def transcribe_with(engine):
     return transcribe_deepgram if engine == "deepgram" else transcribe
 
 
-def groq(system, text, keys, settings, timeout=8):
-    """One Groq chat call on the dictation. Returns the reply text, tidied. Raises on any network problem."""
-    body = json.dumps({
-        "model": settings["groq_model"],
-        "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": f"<dictation>{text}</dictation>"}],
-        "temperature": 0,
-        "reasoning_effort": "low",
-    }).encode()
-    req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=body, headers={
-        "Authorization": f"Bearer {keys['groq']}", "Content-Type": "application/json", "User-Agent": "sondar"})
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                out = json.load(r)["choices"][0]["message"]["content"].strip()
+BACKUP_MODEL = "openai/gpt-oss-20b"     # Groq counts limits per model: when the main one is full, this one is not
+
+
+class RateLimited(Exception):
+    pass
+
+
+def groq(system, text, keys, settings, timeout=8, effort="low"):
+    """One Groq chat call on the dictation. Returns the reply text, tidied. If the main model is over Groq's
+    per-minute limit (8,000 tokens on the free plan), the backup model answers at once instead; only if both are
+    full does it wait a moment and try once more. Raises RateLimited or a network error if nothing works."""
+    models = [settings["groq_model"]] + ([BACKUP_MODEL] if settings["groq_model"] != BACKUP_MODEL else [])
+    wait = 0.0
+    for attempt in range(2):
+        for model in models:
+            body = json.dumps({
+                "model": model,
+                "messages": [{"role": "system", "content": system},
+                             {"role": "user", "content": f"<dictation>{text}</dictation>"}],
+                "temperature": 0,
+                "reasoning_effort": effort,
+            }).encode()
+            req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=body, headers={
+                "Authorization": f"Bearer {keys['groq']}", "Content-Type": "application/json", "User-Agent": "sondar"})
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    out = json.load(r)["choices"][0]["message"]["content"].strip()
+            except urllib.error.HTTPError as e:
+                if e.code != 429:
+                    raise
+                log(f"groq limit reached on {model}")
+                try:
+                    wait = max(wait, float(e.headers.get("retry-after") or 1))
+                except ValueError:
+                    wait = max(wait, 1.0)
+                continue
+            out = re.sub(r"^\s*<dictation>|</dictation>\s*$", "", out).strip()
+            return "\n".join(line.rstrip() for line in out.splitlines())
+        if attempt == 0 and wait <= 3:
+            time.sleep(wait)
+        else:
             break
-        except urllib.error.HTTPError as e:
-            if e.code != 429 or attempt == 2:      # 429: Groq's per-minute limit; it frees up within seconds
-                raise
-            time.sleep(min(4.0, float(e.headers.get("retry-after") or 1.5)))
-    out = re.sub(r"^\s*<dictation>|</dictation>\s*$", "", out).strip()
-    return "\n".join(line.rstrip() for line in out.splitlines())
+    raise RateLimited("Groq limit reached")
 
 
 def cleanup(text, keys, settings):
@@ -429,12 +450,14 @@ def rewrite(text, keys, settings, mode):
     text = spoken_breaks(text)
     times, extra = MODES[mode]["room"]
     try:
-        out = groq(MODES[mode]["prompt"], text, keys, settings, timeout=15)
+        out = groq(MODES[mode]["prompt"], text, keys, settings, timeout=15, effort="medium")
         out = out.replace("**", "")
         wrote_code = "```" in out and "```" not in text
         if out and not wrote_code and len(out) < len(text) * times + extra:
             return out, None
         log(f"{mode} rejected: {out[:200]!r}")
+    except RateLimited:
+        return text, "Groq is busy for a minute. Pasted as spoken."
     except Exception as e:
         log(f"{mode} failed: {e!r}")
     return cleanup(text, keys, settings), f"Couldn't make it {name}. Pasted as spoken."

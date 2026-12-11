@@ -13,7 +13,7 @@ Files live in %USERPROFILE%\.sondar (keys.json, settings.json, usage.json, log.t
 
   python sondar.py                          run (opens Settings first if there is no key)
   python sondar.py --settings               open Settings (in the running copy, if there is one)
-  python sondar.py --test x.wav [--engine deepgram|speechmatics] [--mode formal|prompt]
+  python sondar.py --test x.wav [--engine deepgram|speechmatics] [--speak en|mixed] [--mode formal|prompt]
                                             transcribe a 16 kHz mono wav and print it
   python sondar.py --rewrite formal|prompt "some text"
                                             print the text rewritten in that mode
@@ -68,7 +68,13 @@ DEFAULTS = {
     "mic": "",                             # input device name; empty = Windows default
     "engine": "speechmatics",              # "speechmatics" or "deepgram"
     "mode": "formal",                      # what Ctrl+Shift+Win does: "formal" or "prompt"
+    "speak": "en",                         # "en", or "mixed" for Hindi + English (always written in English)
 }
+SPEAK = {"en": "English", "mixed": "Hindi + English (mixed)"}
+MIXED_COLOR = (80, 210, 140, 255)
+MIXED_NOTE = """
+They speak Hindi, English or a mix of both. The transcript may show Hindi in Devanagari or in Roman letters, and English words in either. Always write the result in natural, fluent English: translate the Hindi, keep English words, names, numbers and technical terms as they are, and keep the meaning, tone and every detail. Casual fillers like "yaar", "bhai", "arre", "accha", "matlab" and "na" are not words to translate; drop them. Never leave Devanagari or Hindi words in the result.
+"""
 CLEANUP_PROMPT = (
     "You clean up dictated text before it is pasted. Remove filler words (um, uh, like, you know), "
     "false starts and repeats. When the speaker corrects themselves (\"no wait\", \"actually\", \"I mean\"), "
@@ -380,6 +386,23 @@ def transcribe_with(engine):
     return transcribe_deepgram if engine == "deepgram" else transcribe
 
 
+def mixed(settings):
+    return settings.get("speak") == "mixed"
+
+
+def listen_plan(settings, keys):
+    """(engine, language) for this dictation. Hindi + English goes to Deepgram's multilingual model when there
+    is a Deepgram key: it keeps English words in English. Otherwise Speechmatics in Hindi."""
+    if not mixed(settings):
+        return settings["engine"], settings["language"]
+    if keys.get("deepgram"):
+        return "deepgram", "multi"
+    return "speechmatics", "hi"
+
+
+DEVANAGARI = re.compile("[ऀ-ॿ]")
+
+
 BACKUP_MODEL = "openai/gpt-oss-20b"     # Groq counts limits per model: when the main one is full, this one is not
 
 
@@ -428,12 +451,15 @@ def groq(system, text, keys, settings, timeout=8, effort="low"):
 def cleanup(text, keys, settings):
     """Optional AI polish with Groq. Falls back to the plain transcript on any problem."""
     text = spoken_breaks(text)
-    if not (keys.get("groq") and len(text.split()) > 2):
+    hindi = mixed(settings)
+    if not (keys.get("groq") and (len(text.split()) > 2 or (hindi and DEVANAGARI.search(text)))):
         return text
     prompt = CLEANUP_PROMPT + " Keep existing line breaks. Keep names and brand spellings exactly as given."
+    if hindi:
+        prompt = prompt.replace(" and language;", ";") + MIXED_NOTE
     try:
         out = groq(prompt, text, keys, settings)
-        if out and len(out) < len(text) * 1.5 + 20:     # it cleaned, it did not answer
+        if out and len(out) < len(text) * (2.5 if hindi else 1.5) + 20:     # it cleaned, it did not answer
             return out
         log(f"cleanup rejected: {out[:200]!r}")
     except Exception as e:
@@ -449,8 +475,11 @@ def rewrite(text, keys, settings, mode):
         return spoken_breaks(text), f"{name} needs a Groq key. Pasted as spoken."
     text = spoken_breaks(text)
     times, extra = MODES[mode]["room"]
+    if mixed(settings):
+        times += 1
     try:
-        out = groq(MODES[mode]["prompt"], text, keys, settings, timeout=15, effort="medium")
+        out = groq(MODES[mode]["prompt"] + (MIXED_NOTE if mixed(settings) else ""), text, keys, settings,
+                   timeout=15, effort="medium")
         out = out.replace("**", "")
         wrote_code = "```" in out and "```" not in text
         if out and not wrote_code and len(out) < len(text) * times + extra:
@@ -696,8 +725,17 @@ class BLENDFUNCTION(ctypes.Structure):
                 ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_byte)]
 
 
-def font(size, bold=False):
-    for name in (("seguisb.ttf", "segoeuib.ttf") if bold else ("segoeui.ttf",)):
+_CONS = "[क-हक़-य़]़?"
+_I_SIGN = re.compile("(" + _CONS + "(?:्" + _CONS + ")*)ि")
+
+
+def for_screen(text):
+    """Pillow here has no Indic shaping, so the short-i sign (ि) would land after its letter; draw it first."""
+    return _I_SIGN.sub(lambda m: "ि" + m.group(1), text)
+
+
+def font(size, bold=False, names=None):
+    for name in names or (("seguisb.ttf", "segoeuib.ttf") if bold else ("segoeui.ttf",)):
         try:
             return ImageFont.truetype(os.path.join(os.environ["WINDIR"], "Fonts", name), size)
         except OSError:
@@ -724,6 +762,7 @@ class Pill:
         self.q = queue.Queue()
         self.state, self.mode, self.live = "idle", "hold", False
         self.rewrite = None        # "formal" / "prompt" while Ctrl+Shift+Win is on: shown as a label
+        self.mixed = False         # Hindi + English setting: a green HI+EN label
         self.level = 0.0
         self.toast = None          # (text, kind, until)
         self.final_words, self.partial_words = "", ""
@@ -748,6 +787,7 @@ class Pill:
         self.fonts = {k: font(int(v * self.scale * self.SS), b) for k, (v, b) in
                       {"s": (11.5, False), "m": (13, False), "b": (12, True), "t": (11.5, False),
                        "l": (11.5, True)}.items()}
+        self.fonts["h"] = font(int(11.5 * self.scale * self.SS), names=("Nirmala.ttc", "Nirmala.ttf", "segoeui.ttf"))
         self.render()
         root.after(33, self.tick)
 
@@ -943,13 +983,15 @@ class Pill:
         Ctrl+Shift+Win the mode's name leads the line in its colour, from the first moment."""
         fw, pw = self.final_words, self.partial_words
         full = (fw + " " + pw).strip() if pw else fw
-        label = MODES[self.rewrite]["name"] if self.rewrite in MODES else ""
-        if not full and not label:
+        labels = ([(MODES[self.rewrite]["name"], MODES[self.rewrite]["color"])] if self.rewrite in MODES else []) \
+            + ([("HI+EN", MIXED_COLOR)] if self.mixed else [])
+        if not full and not labels:
             return
-        full = " ".join(full.split()[-6:])          # just the last few words
-        f, lf = self.fonts["t"], self.fonts["l"]
+        full = for_screen(" ".join(full.split()[-6:]))          # just the last few words
+        f, lf = self.fonts["h" if DEVANAGARI.search(full) else "t"], self.fonts["l"]
         tl = lambda t: d.textlength(t, font=f) / u(1)
-        lw = (d.textlength(label, font=lf) / u(1) + (6 if full else 0)) if label else 0
+        widths = [d.textlength(t, font=lf) / u(1) for t, _ in labels]
+        lw = (sum(widths) + 6 * (len(labels) - 1) + (6 if full else 0)) if labels else 0
         room, cut = 220 - lw, 0
         while cut < len(full) and tl("\u2026" + full[cut:]) > room:
             cut += max(1, (len(full) - cut) // 30)
@@ -957,9 +999,11 @@ class Pill:
         w = lw + tl(shown) + 14
         rrect(cx - w / 2, bottom - 17, cx + w / 2, bottom, 8.5, (0, 0, 0, 210))
         x = cx - w / 2 + 7
-        if label:
-            d.text((u(x), u(bottom - 8.5)), label, font=lf, fill=MODES[self.rewrite]["color"], anchor="lm")
-            x += lw
+        for (t, color), tw in zip(labels, widths):
+            d.text((u(x), u(bottom - 8.5)), t, font=lf, fill=color, anchor="lm")
+            x += tw + 6
+        if labels and not full:
+            x -= 6
         n_white = max(0, len(fw) - cut) + (1 if cut else 0)
         a, b = shown[:n_white], shown[n_white:]
         d.text((u(x), u(bottom - 8.5)), a, font=f, fill=(255, 255, 255, 255), anchor="lm")
@@ -1160,7 +1204,8 @@ class App:
 
     # sessions ----------------------------------------------------------
     def start(self, mode):
-        keys, engine = load_keys(), load_settings()["engine"]
+        keys, settings = load_keys(), load_settings()
+        engine = listen_plan(settings, keys)[0]
         if not keys[engine]:
             self.pill.message(f"Add your {ENGINES[engine]} key in Settings", "error", 4)
             self.root.after(0, open_settings, self.root, self)
@@ -1168,6 +1213,7 @@ class App:
         self.state, self.cancelled, self.rewrite, self.decided = mode, False, None, False
         self.chunks = asyncio.Queue()
         play("start")
+        self.pill.mixed = mixed(settings)
         self.pill.listen(mode)
         self.task = asyncio.run_coroutine_threadsafe(self.run(self.chunks, keys), self.loop)
 
@@ -1189,6 +1235,7 @@ class App:
 
     async def run(self, chunks, keys):
         settings = load_settings()
+        engine, language = listen_plan(settings, keys)
         live = {"on": True, "heard": 0.0, "seconds": 0.0}
         started = time.time()
 
@@ -1219,9 +1266,8 @@ class App:
             with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=640,
                                    device=mic_index(settings["mic"]), callback=on_audio):
                 # Audio is queued from the first moment, so words said while connecting are kept.
-                engine = settings["engine"]
-                text = await transcribe_with(engine)(keys[engine], settings, chunks, self.pill.set_words,
-                                                     self.pill.set_live)
+                text = await transcribe_with(engine)(keys[engine], {**settings, "language": language}, chunks,
+                                                     self.pill.set_words, self.pill.set_live)
         except Exception as e:
             error = e
         live["on"] = False
@@ -1233,7 +1279,7 @@ class App:
             log(f"error: {error!r}")
             play("error")
             self.pill.idle()
-            self.pill.message(friendly(error, settings["engine"]), "error", 5)
+            self.pill.message(friendly(error, engine), "error", 5)
         elif self.cancelled:
             play("stop")
             self.pill.idle()
@@ -1250,6 +1296,9 @@ class App:
                 final, note = await asyncio.to_thread(rewrite, text, keys, settings, mode)
             else:
                 final, note = await asyncio.to_thread(cleanup, text, keys, settings), None
+            if mixed(settings) and DEVANAGARI.search(final) and not note:
+                note = ("Hindi to English needs a Groq key. Pasted as heard." if not keys.get("groq")
+                        else "Couldn't turn it into English. Pasted as heard.")
             self.last_text, self.last_keep_case = final, bool(mode) and note is None
             await asyncio.to_thread(self.deliver, final, self.last_keep_case)
             if note:
@@ -1509,6 +1558,12 @@ def open_settings(root, app=None):
     gq = key_entry(body, keys.get("groq", ""), 52)
     gq.pack(anchor="w", fill="x")
 
+    field("Language you speak", "Hindi + English: speak Hindi, English or both. Always written in English "
+                                "(needs the Groq key; uses Deepgram if it has a key).")
+    v_speak = tk.StringVar(value=SPEAK.get(s.get("speak"), SPEAK["en"]))
+    ttk.Combobox(body, textvariable=v_speak, values=list(SPEAK.values()), state="readonly", width=50,
+                 font=F).pack(anchor="w", fill="x")
+
     field("Microphone")
     mics = ["Windows default"] + microphones()
     v_mic = tk.StringVar(value=s["mic"] if s["mic"] in mics else "Windows default")
@@ -1516,10 +1571,13 @@ def open_settings(root, app=None):
 
     def save():
         save_json(KEYS_FILE, {**{n: e.real() for n, e in entries.items()}, "groq": gq.real()})
-        save_json(SETTINGS_FILE, {**load_settings(), "engine": v_engine.get(),
+        speak = next(k for k, v in SPEAK.items() if v == v_speak.get())
+        save_json(SETTINGS_FILE, {**load_settings(), "engine": v_engine.get(), "speak": speak,
                                   "mic": "" if v_mic.get() == "Windows default" else v_mic.get()})
         if app:
             app.refresh_usage()
+            if app.icon:
+                app.icon.title = tray_tip()
         win.destroy()
 
     btns = tk.Frame(body, bg="#f3f3f3")
@@ -1538,7 +1596,8 @@ def open_settings(root, app=None):
 
 
 def tray_tip():
-    return f"Sondar: {MODES[current_mode()]['name']} mode"
+    tip = f"Sondar: {MODES[current_mode()]['name']} mode"
+    return tip + (", Hindi + English" if mixed(load_settings()) else "")
 
 
 def start_tray(root, app, ui_q):
@@ -1591,9 +1650,12 @@ def test_file(path):
         t0 = time.time()
         if "--engine" in sys.argv:
             settings["engine"] = sys.argv[sys.argv.index("--engine") + 1]
-        raw = await transcribe_with(settings["engine"])(keys[settings["engine"]], settings, chunks, lambda f, p: None)
+        if "--speak" in sys.argv:
+            settings["speak"] = sys.argv[sys.argv.index("--speak") + 1]
+        engine, language = listen_plan(settings, keys)
+        raw = await transcribe_with(engine)(keys[engine], {**settings, "language": language}, chunks, lambda f, p: None)
         t1 = time.time()
-        print(f"RAW ({settings['engine']}):", raw, f"({t1 - t0:.1f}s)")
+        print(f"RAW ({engine}, {language}):", raw, f"({t1 - t0:.1f}s)")
         print("CLEANED:", cleanup(raw, keys, settings), f"({time.time() - t1:.1f}s)")
         if "--mode" in sys.argv:
             t2 = time.time()

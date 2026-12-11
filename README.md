@@ -57,6 +57,14 @@ Pick a mode from the tray icon: right-click → **Modes**. Then hold Shift with 
 - Modes need a Groq key. If it is missing or Groq can't be reached, your words are pasted as spoken and a short note says why. Nothing is lost.
 - It only rewrites. It never answers or acts on what you said, even if you dictate a question or a command.
 
+## Hindi + English
+
+In **Settings → Language you speak**, pick **Hindi + English (mixed)**. Then speak Hindi, English or both in one sentence, and Sondar always pastes English: *"yaar login page pe button ka color blue kar do"* becomes *"Change the button color on the login page to blue."* It works with plain Ctrl+Win and with both modes.
+
+- It uses Deepgram's multilingual model when you have a Deepgram key (it keeps English words in English), otherwise Speechmatics in Hindi.
+- Turning it into English needs the Groq key. Without one, the words are pasted as heard and a note says why.
+- While recording, the pill shows a green **HI+EN** label.
+
 ## Speech engines
 
 Bring your own key. Choose the engine in **Settings**:
@@ -89,6 +97,7 @@ pythonw sondar.py
 python sondar.py --test some.wav                  # 16 kHz mono 16-bit WAV, uses the engine from Settings
 python sondar.py --test some.wav --engine deepgram
 python sondar.py --test some.wav --mode formal      # also print the Formal rewrite
+python sondar.py --test some.wav --speak mixed      # Hindi + English, written in English
 python sondar.py --rewrite prompt "add dark mode to the settings page"   # try a mode on typed text
 ```
 

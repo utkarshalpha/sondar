@@ -61,7 +61,7 @@ Pick a mode from the tray icon: right-click → **Modes**. Then hold Shift with 
 
 In **Settings → Language you speak**, pick **Hindi + English (mixed)**. Then speak Hindi, English or both in one sentence, and Sondar always pastes English: *"yaar login page pe button ka color blue kar do"* becomes *"Change the button color on the login page to blue."* It works with plain Ctrl+Win and with both modes.
 
-- It uses Deepgram's multilingual model when you have a Deepgram key (it keeps English words in English), otherwise Speechmatics in Hindi.
+- Each engine makes different mistakes with Hindi (one drops a "नहीं", another hears "cash" for cache), so the same audio goes to every engine you have a key for: Deepgram and Speechmatics live, and Groq's Whisper when you stop. Groq compares the versions, keeps what most of them heard, then writes it in English. If one engine fails, the others carry on.
 - Turning it into English needs the Groq key. Without one, the words are pasted as heard and a note says why.
 - While recording, the pill shows a green **HI+EN** label.
 

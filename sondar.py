@@ -22,6 +22,7 @@ import array
 import asyncio
 import ctypes
 import ctypes.wintypes as wt
+import io
 import json
 import math
 import os
@@ -35,6 +36,7 @@ import time
 import tkinter as tk
 import urllib.parse
 import urllib.request
+import uuid
 import wave
 import webbrowser
 import winsound
@@ -74,7 +76,17 @@ SPEAK = {"en": "English", "mixed": "Hindi + English (mixed)"}
 MIXED_COLOR = (80, 210, 140, 255)
 MIXED_NOTE = """
 They speak Hindi, English or a mix of both. The transcript may show Hindi in Devanagari or in Roman letters, and English words in either. Always write the result in natural, fluent English: translate the Hindi, keep English words, names, numbers and technical terms as they are, and keep the meaning, tone and every detail. Casual fillers like "yaar", "bhai", "arre", "accha", "matlab" and "na" are not words to translate; drop them. Never leave Devanagari or Hindi words in the result.
+How to translate: work out the full meaning of each sentence before writing, even when it was said out of order ("वो जो aunty है ना, kitchen में काम करती थी, उनको बोल देना" = "Tell the aunty who used to work in the kitchen"). Keep who does what, to whom, and when ("कल नहीं, परसों" = not tomorrow, the day after). Keep every negation. Translate idioms by meaning, not word by word ("लेते आना" = bring along, "आ नहीं पाऊंगा" = won't be able to come).
 """
+SEVERAL_HEARD = """
+The same recording went through several speech-to-text engines; each version is inside <heard>. Each makes different mistakes: one may drop a small word such as नहीं / "not", mishear an English word ("cash" for cache, "hard deck" for "haan, deck"), or write English words in Hindi script. Compare them word by word to work out what was really said. Where they differ on something that changes the meaning (a "not", a number, a name, a time, who does what to whom), trust the reading most versions share and that makes sense. Then write that one message; never combine, list or repeat the versions.
+"""
+
+
+def split_heard(text):
+    """(text for Groq, plain fallback text). The fallback is the first engine's version, pasted if Groq fails."""
+    versions = HEARD.findall(text)
+    return (text, versions[0]) if versions else (text, text)
 CLEANUP_PROMPT = (
     "You clean up dictated text before it is pasted. Remove filler words (um, uh, like, you know), "
     "false starts and repeats. When the speaker corrects themselves (\"no wait\", \"actually\", \"I mean\"), "
@@ -391,16 +403,78 @@ def mixed(settings):
 
 
 def listen_plan(settings, keys):
-    """(engine, language) for this dictation. Hindi + English goes to Deepgram's multilingual model when there
-    is a Deepgram key: it keeps English words in English. Otherwise Speechmatics in Hindi."""
+    """(engine, language) for this dictation. Hindi + English: the engine whose live words the pill shows."""
     if not mixed(settings):
         return settings["engine"], settings["language"]
-    if keys.get("deepgram"):
-        return "deepgram", "multi"
-    return "speechmatics", "hi"
+    return ("deepgram" if keys.get("deepgram") else "speechmatics"), "hi"
 
 
 DEVANAGARI = re.compile("[ऀ-ॿ]")
+HEARD = re.compile(r"<heard>(.*?)</heard>", re.S)
+WHISPER_MAX = 10 * 60 * RATE * 2          # Groq takes files up to 25 MB; 10 minutes of 16 kHz audio is 19 MB
+
+
+def whisper_hindi(audio, keys):
+    """The whole clip through Groq's Whisper large-v3, in Hindi. It hears Hindi words (and "not") best."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1), w.setsampwidth(2), w.setframerate(RATE)
+        w.writeframes(audio)
+    b = "sondar" + uuid.uuid4().hex
+    parts = [f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+             for k, v in (("model", "whisper-large-v3"), ("language", "hi"), ("temperature", "0"))]
+    body = b"".join(parts) + (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="a.wav"\r\n'
+                              "Content-Type: audio/wav\r\n\r\n").encode() + buf.getvalue() + f"\r\n--{b}--\r\n".encode()
+    req = urllib.request.Request("https://api.groq.com/openai/v1/audio/transcriptions", data=body, headers={
+        "Authorization": f"Bearer {keys['groq']}", "Content-Type": f"multipart/form-data; boundary={b}",
+        "User-Agent": "sondar"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return tidy(json.load(r).get("text", ""))
+
+
+async def transcribe_mixed(keys, settings, audio_chunks, on_partial, on_ready=lambda: None):
+    """Hindi + English. Each engine makes different mistakes (one drops a "नहीं", another hears "cash" for
+    cache), so the same audio goes to all of them: Deepgram and Speechmatics live, then Groq Whisper on the
+    whole clip. Returns the versions wrapped in <heard> tags for the Groq step to compare, or the only one."""
+    engines = [(transcribe_deepgram if name == "deepgram" else transcribe, keys[name])
+               for name in ("deepgram", "speechmatics") if keys.get(name)]
+    queues = [asyncio.Queue() for _ in engines]
+    audio = bytearray()
+
+    async def fan_out():
+        while (chunk := await audio_chunks.get()) is not None:
+            audio.extend(chunk)
+            for q in queues:
+                q.put_nowait(chunk)
+        for q in queues:
+            q.put_nowait(None)
+
+    async def whisper():                  # starts the moment you stop, while the live engines finish
+        await feeder
+        if keys.get("groq") and audio and len(audio) <= WHISPER_MAX:
+            try:
+                return await asyncio.to_thread(whisper_hindi, bytes(audio), keys)
+            except Exception as e:
+                log(f"mixed: whisper failed: {e!r}")
+        return ""
+
+    feeder = asyncio.create_task(fan_out())
+    whisper_task = asyncio.create_task(whisper())
+    quiet = lambda *a: None
+    results = await asyncio.gather(*[fn(key, {**settings, "language": "hi"}, q, on_partial if i == 0 else quiet,
+                                        on_ready) for i, ((fn, key), q) in enumerate(zip(engines, queues))],
+                                   return_exceptions=True)
+    versions = [r for r in results if isinstance(r, str) and r]
+    errors = [r for r in results if isinstance(r, BaseException)]
+    for e in errors:
+        log(f"mixed: an engine failed: {e!r}")
+    if (w := await whisper_task):
+        versions.append(w)
+    if not versions:
+        if errors:
+            raise errors[0]
+        return ""
+    return versions[0] if len(versions) == 1 else "\n".join(f"<heard>{v}</heard>" for v in versions)
 
 
 BACKUP_MODEL = "openai/gpt-oss-20b"     # Groq counts limits per model: when the main one is full, this one is not
@@ -450,15 +524,15 @@ def groq(system, text, keys, settings, timeout=8, effort="low"):
 
 def cleanup(text, keys, settings):
     """Optional AI polish with Groq. Falls back to the plain transcript on any problem."""
-    text = spoken_breaks(text)
+    send, text = split_heard(spoken_breaks(text))
     hindi = mixed(settings)
     if not (keys.get("groq") and (len(text.split()) > 2 or (hindi and DEVANAGARI.search(text)))):
         return text
     prompt = CLEANUP_PROMPT + " Keep existing line breaks. Keep names and brand spellings exactly as given."
     if hindi:
-        prompt = prompt.replace(" and language;", ";") + MIXED_NOTE
+        prompt = prompt.replace(" and language;", ";") + MIXED_NOTE + (SEVERAL_HEARD if send != text else "")
     try:
-        out = groq(prompt, text, keys, settings)
+        out = groq(prompt, send, keys, settings, effort="medium" if hindi else "low")
         if out and len(out) < len(text) * (2.5 if hindi else 1.5) + 20:     # it cleaned, it did not answer
             return out
         log(f"cleanup rejected: {out[:200]!r}")
@@ -471,15 +545,17 @@ def rewrite(text, keys, settings, mode):
     """Ctrl+Shift+Win: rewrite in the chosen mode. Returns (text, note); on any problem the text is pasted as
     spoken (cleaned) and the note says why, so a dictation is never lost."""
     name = MODES[mode]["name"]
+    full = spoken_breaks(text)
+    send, text = split_heard(full)
     if not keys.get("groq"):
-        return spoken_breaks(text), f"{name} needs a Groq key. Pasted as spoken."
-    text = spoken_breaks(text)
+        return text, f"{name} needs a Groq key. Pasted as spoken."
     times, extra = MODES[mode]["room"]
+    extra_prompt = ""
     if mixed(settings):
         times += 1
+        extra_prompt = MIXED_NOTE + (SEVERAL_HEARD if send != text else "")
     try:
-        out = groq(MODES[mode]["prompt"] + (MIXED_NOTE if mixed(settings) else ""), text, keys, settings,
-                   timeout=15, effort="medium")
+        out = groq(MODES[mode]["prompt"] + extra_prompt, send, keys, settings, timeout=15, effort="medium")
         out = out.replace("**", "")
         wrote_code = "```" in out and "```" not in text
         if out and not wrote_code and len(out) < len(text) * times + extra:
@@ -489,7 +565,7 @@ def rewrite(text, keys, settings, mode):
         return text, "Groq is busy for a minute. Pasted as spoken."
     except Exception as e:
         log(f"{mode} failed: {e!r}")
-    return cleanup(text, keys, settings), f"Couldn't make it {name}. Pasted as spoken."
+    return cleanup(full, keys, settings), f"Couldn't make it {name}. Pasted as spoken."
 
 
 def deepgram_balance(key):
@@ -1266,8 +1342,11 @@ class App:
             with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=640,
                                    device=mic_index(settings["mic"]), callback=on_audio):
                 # Audio is queued from the first moment, so words said while connecting are kept.
-                text = await transcribe_with(engine)(keys[engine], {**settings, "language": language}, chunks,
-                                                     self.pill.set_words, self.pill.set_live)
+                if mixed(settings):
+                    text = await transcribe_mixed(keys, settings, chunks, self.pill.set_words, self.pill.set_live)
+                else:
+                    text = await transcribe_with(engine)(keys[engine], {**settings, "language": language}, chunks,
+                                                         self.pill.set_words, self.pill.set_live)
         except Exception as e:
             error = e
         live["on"] = False
@@ -1559,7 +1638,7 @@ def open_settings(root, app=None):
     gq.pack(anchor="w", fill="x")
 
     field("Language you speak", "Hindi + English: speak Hindi, English or both. Always written in English "
-                                "(needs the Groq key; uses Deepgram if it has a key).")
+                                "(needs the Groq key; uses every speech key you have together).")
     v_speak = tk.StringVar(value=SPEAK.get(s.get("speak"), SPEAK["en"]))
     ttk.Combobox(body, textvariable=v_speak, values=list(SPEAK.values()), state="readonly", width=50,
                  font=F).pack(anchor="w", fill="x")
@@ -1653,7 +1732,11 @@ def test_file(path):
         if "--speak" in sys.argv:
             settings["speak"] = sys.argv[sys.argv.index("--speak") + 1]
         engine, language = listen_plan(settings, keys)
-        raw = await transcribe_with(engine)(keys[engine], {**settings, "language": language}, chunks, lambda f, p: None)
+        if mixed(settings):
+            raw = await transcribe_mixed(keys, settings, chunks, lambda f, p: None)
+        else:
+            raw = await transcribe_with(engine)(keys[engine], {**settings, "language": language}, chunks,
+                                                lambda f, p: None)
         t1 = time.time()
         print(f"RAW ({engine}, {language}):", raw, f"({t1 - t0:.1f}s)")
         print("CLEANED:", cleanup(raw, keys, settings), f"({time.time() - t1:.1f}s)")

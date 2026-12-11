@@ -1111,8 +1111,46 @@ def relaunch():
         cmd = [sys.executable, "--restart"]
     else:
         cmd = [os.path.join(os.path.dirname(sys.executable), "pythonw.exe"), os.path.abspath(__file__), "--restart"]
-    subprocess.Popen(cmd, creationflags=0x00000008 | 0x00000200)      # detached, own process group
+    if restarted_recently():
+        log("restart skipped: already restarted in the last 2 minutes")
+        return
+    try:
+        open(RESTART_FILE, "w").close()
+    except OSError:
+        pass
+    env = dict(os.environ)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"      # the new .exe must unpack its own files, not reuse ours (we delete them on exit)
+    for k in ("_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE", "_PYI_PARENT_PROCESS_LEVEL", "_PYI_SPLASH_IPC"):
+        env.pop(k, None)
+    subprocess.Popen(cmd, env=env, creationflags=0x00000008 | 0x00000200)      # detached, own process group
     os._exit(0)
+
+
+RESTART_FILE = os.path.join(HOME, "last-restart")
+
+
+def restarted_recently(seconds=120):
+    """Guard against a restart loop: at most one self-restart every 2 minutes."""
+    try:
+        return time.time() - os.path.getmtime(RESTART_FILE) < seconds
+    except OSError:
+        return False
+
+
+def screen_unlocked():
+    """True when the normal desktop has the keyboard. On the lock screen our hook cannot hear keys, so the
+    hook check would wrongly report it dead."""
+    user32.OpenInputDesktop.restype = ctypes.c_void_p
+    h = user32.OpenInputDesktop(0, False, 0x0001)
+    if not h:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(64)
+        need = ctypes.c_ulong()
+        ok = user32.GetUserObjectInformationW(ctypes.c_void_p(h), 2, buf, ctypes.sizeof(buf), ctypes.byref(need))
+        return bool(ok) and buf.value.lower() == "default"
+    finally:
+        user32.CloseDesktop(ctypes.c_void_p(h))
 
 
 def hook_alive(app, wait=1.5):
@@ -1147,7 +1185,7 @@ def watchdog(app, check=3.0, frozen_after=10.0, hook_every=30.0):
             relaunch()
         if app.state == "idle" and now - last_hook > hook_every:
             last_hook = now
-            if not hook_alive(app) and not hook_alive(app):        # two misses in a row, to be sure
+            if screen_unlocked() and not hook_alive(app) and not hook_alive(app) and screen_unlocked():
                 log("keyboard hook lost: restarting Sondar")
                 relaunch()
 

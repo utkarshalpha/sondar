@@ -34,13 +34,28 @@ Wispr Flow does more (per-app tone, snippets, team features, mobile). Sondar doe
 |---|---|
 | **Ctrl + Win** | Start talking |
 | **Ctrl + Win** again | Stop and paste the text at your cursor |
+| **Ctrl + Shift + Win** | Same, but rewritten in your mode first (Formal or Prompt) |
 | **Esc** | Cancel |
 | **Alt + Shift + Z** | Paste the last dictation again |
 
 - While you talk, a small black pill with a live waveform sits above the taskbar, with your last few words in small text above it. Nothing is on screen otherwise.
 - A soft tap sound plays when you start and stop. Music and videos are muted while you talk, then put back.
 - If the cursor isn't in a text box when you finish, nothing is lost: the text is copied and a small card shows it with a **Copy** button for 5 seconds.
-- Sondar starts with Windows and lives in the tray (right-click: Microphone, Settings, Quit).
+- Sondar starts with Windows and lives in the tray (right-click: Modes, Microphone, Settings, Quit).
+
+## Modes (Ctrl + Shift + Win)
+
+Pick a mode from the tray icon: right-click → **Modes**. Then hold Shift with Ctrl+Win, and Sondar rewrites what you said before pasting it. Plain Ctrl+Win stays as it is.
+
+| Mode | For | You say | It pastes |
+|---|---|---|---|
+| **Formal** (default) | Office messages, meetings, email | "send me these files on monday" | "Please send me these files on Monday." |
+| **Prompt** | AI coding tools (Claude Code, Cursor, Copilot) | "add dark mode to settings dot tsx, remember it in local storage, don't touch the header" | A goal line, then **Requirements:** and **Don't:** bullets, with `settings.tsx` spelled right |
+
+- Shift counts on either press: start with Ctrl+Win and stop with Ctrl+Shift+Win, or the other way round.
+- While recording, the pill shows the mode's name (orange **Formal**, blue **Prompt**) before your words.
+- Modes need a Groq key. If it is missing or Groq can't be reached, your words are pasted as spoken and a short note says why. Nothing is lost.
+- It only rewrites. It never answers or acts on what you said, even if you dictate a question or a command.
 
 ## Speech engines
 
@@ -73,11 +88,13 @@ pythonw sondar.py
 ```powershell
 python sondar.py --test some.wav                  # 16 kHz mono 16-bit WAV, uses the engine from Settings
 python sondar.py --test some.wav --engine deepgram
+python sondar.py --test some.wav --mode formal      # also print the Formal rewrite
+python sondar.py --rewrite prompt "add dark mode to the settings page"   # try a mode on typed text
 ```
 
 ## Privacy
 
-Audio goes straight from your PC to the speech engine you chose, and (if you added a Groq key) the text goes to Groq for cleanup. Sondar has no server of its own and collects nothing.
+Audio goes straight from your PC to the speech engine you chose, and (if you added a Groq key) the text goes to Groq for cleanup and modes. Sondar has no server of its own and collects nothing.
 
 ## Contributing
 

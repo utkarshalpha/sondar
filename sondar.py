@@ -1480,7 +1480,7 @@ def open_settings(root, app=None):
 
 
 def tray_tip():
-    return f"Sondar - Ctrl+Win to talk, Ctrl+Shift+Win for {MODES[current_mode()]['name']}"
+    return f"Sondar: {MODES[current_mode()]['name']} mode"
 
 
 def start_tray(root, app, ui_q):

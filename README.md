@@ -65,6 +65,10 @@ In **Settings → Language you speak**, pick **Hindi + English (mixed)**. Then s
 - Turning it into English needs the Groq key. Without one, the words are pasted as heard and a note says why.
 - While recording, the pill shows a green **HI+EN** label.
 
+## Only my voice
+
+On by default (tray menu: **Only my voice**). If someone nearby talks while you dictate, their words are left out. A voice is left out only when the speech engine hears it as a different speaker *and* it is clearly quieter than you (less than half as loud). Left-out words are saved in **Recent dictations**, so nothing is lost. Someone talking as close to the mic as you are can't be told apart this way.
+
 ## Meeting notes (Alt + Shift + M)
 
 Press **Alt + Shift + M** when a meeting starts (or use **Meeting notes** in the tray menu). Press it again, or **End** on the overlay, when it's over.

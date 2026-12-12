@@ -80,6 +80,7 @@ DEFAULTS = {
     "engine": "speechmatics",              # "speechmatics" or "deepgram"
     "mode": "formal",                      # what Ctrl+Shift+Win does: "formal" or "prompt"
     "speak": "en",                         # "en", or "mixed" for Hindi + English (always written in English)
+    "my_voice_only": True,                 # leave out other people talking nearby (quieter, different speaker)
 }
 SPEAK = {"en": "English", "mixed": "Hindi + English (mixed)"}
 MIXED_COLOR = (80, 210, 140, 255)
@@ -527,6 +528,79 @@ def tidy(text):
     return re.sub(r"\s+([.,?!;:])", r"\1", text).strip()
 
 
+class VoiceGate:
+    """Keeps only the voice of the person dictating. The speech engine labels each word with a speaker; the
+    person at the mic is the loudest one. A speaker is left out only if they are a different speaker AND
+    clearly quieter (under half as loud, about 6 dB): if the engine wrongly splits you into two speakers,
+    both are equally loud and both are kept. Left-out words are kept in self.dropped (and the history)."""
+    RATIO = 0.5
+
+    def __init__(self, on=True):
+        self.on, self.levels, self.t, self.dropped = on, [], 0.0, []
+
+    def heard_audio(self, chunk):
+        """Called with each chunk as it is sent, so word times can be matched to loudness."""
+        samples = array.array("h", chunk)
+        dur = len(samples) / RATE
+        part = samples[::4]
+        rms = math.sqrt(sum(x * x for x in part) / max(1, len(part))) / 32768
+        self.levels.append((self.t, self.t + dur, rms))
+        self.t += dur
+
+    def loudness(self, start, end):
+        # levels are in time order, 40 ms each: jump straight to the right place
+        if not self.levels:
+            return 0.0
+        step = self.levels[0][1] - self.levels[0][0] or 0.04
+        i0 = max(0, int(start / step) - 1)
+        vals = [r for a, b, r in self.levels[i0:int(end / step) + 2] if b > start and a < end]
+        return max(vals) if vals else 0.0
+
+    def split(self, words):
+        """words: dicts with text, speaker, start, end, glue. Returns (kept, left_out)."""
+        if not self.on:
+            return words, []
+        speakers = {w["speaker"] for w in words if w["speaker"] is not None}
+        if len(speakers) < 2:
+            return words, []
+        loud = {}
+        for sp in speakers:
+            vals = sorted(self.loudness(w["start"], w["end"]) for w in words if w["speaker"] == sp)
+            loud[sp] = vals[len(vals) // 2]
+        top = max(loud.values())
+        if top <= 0:
+            return words, []
+        mine = {sp for sp, v in loud.items() if v >= top * self.RATIO}
+        kept = [w for w in words if w["speaker"] is None or w["speaker"] in mine]
+        return kept, [w for w in words if w["speaker"] is not None and w["speaker"] not in mine]
+
+    @staticmethod
+    def join(words):
+        out = ""
+        for w in words:
+            out += w["text"] if (w["glue"] or not out) else " " + w["text"]
+        return tidy(out)
+
+    def text(self, words):
+        kept, left = self.split(words)
+        return self.join(kept), left
+
+    def live(self, words, partial):
+        """(confirmed, in progress) for the pill, both with other voices left out."""
+        kept, _ = self.split(words + partial)
+        ids = {id(w) for w in partial}
+        return self.join([w for w in kept if id(w) not in ids]), self.join([w for w in kept if id(w) in ids])
+
+    def silence(self, audio):
+        """The recording with the left-out voices made silent (for Whisper, which can't tell speakers apart)."""
+        out = bytearray(audio)
+        for w in self.dropped:
+            a = max(0, int((w["start"] - 0.05) * RATE) * 2)
+            b = min(len(out), int((w["end"] + 0.05) * RATE) * 2)
+            out[a:b] = bytes(b - a)
+        return bytes(out)
+
+
 def spoken_breaks(text):
     text = re.sub(r"\s*\bnew paragraph\b[.,]?\s*", "\n\n", text, flags=re.I)
     return re.sub(r"\s*\bnew line\b[.,]?\s*", "\n", text, flags=re.I).strip()
@@ -543,7 +617,20 @@ async def transcribe(key, settings, audio_chunks, on_partial, on_ready=lambda: N
     }
     if settings["language"] == "en":
         config["transcript_filtering_config"] = {"remove_disfluencies": True}
-    finals = []
+    gate = settings.get("_gate") or VoiceGate(settings.get("my_voice_only", True))
+    if gate.on:
+        config["diarization"] = "speaker"
+    finals, words = [], []
+
+    def sm_words(results):
+        out = []
+        for r in results:
+            alt = (r.get("alternatives") or [{}])[0]
+            sp = alt.get("speaker")
+            out.append({"text": alt.get("content", ""), "speaker": None if sp in (None, "UU") else sp,
+                        "start": r.get("start_time", 0), "end": r.get("end_time", 0),
+                        "glue": r.get("type") == "punctuation" and r.get("attaches_to", "previous") == "previous"})
+        return out
     async with connect(URL, additional_headers={"Authorization": f"Bearer {key}"},
                        max_size=None, open_timeout=8) as ws:
         await ws.send(json.dumps({
@@ -562,6 +649,7 @@ async def transcribe(key, settings, audio_chunks, on_partial, on_ready=lambda: N
         async def send():
             sent = 0
             while (chunk := await audio_chunks.get()) is not None:
+                gate.heard_audio(chunk)
                 await ws.send(chunk)
                 sent += 1
             await ws.send(json.dumps({"message": "EndOfStream", "last_seq_no": sent}))
@@ -572,12 +660,19 @@ async def transcribe(key, settings, audio_chunks, on_partial, on_ready=lambda: N
                 m = json.loads(raw)
                 kind = m.get("message")
                 if kind == "AddTranscript":
-                    text = tidy(m.get("metadata", {}).get("transcript", ""))
-                    if text:
-                        finals.append(text)
-                    on_partial(" ".join(finals), "")
+                    if gate.on:
+                        words.extend(sm_words(m.get("results", [])))
+                        on_partial(gate.text(words)[0], "")
+                    else:
+                        text = tidy(m.get("metadata", {}).get("transcript", ""))
+                        if text:
+                            finals.append(text)
+                        on_partial(" ".join(finals), "")
                 elif kind == "AddPartialTranscript":
-                    on_partial(" ".join(finals), tidy(m.get("metadata", {}).get("transcript", "")))
+                    if gate.on:
+                        on_partial(*gate.live(words, sm_words(m.get("results", []))))
+                    else:
+                        on_partial(" ".join(finals), tidy(m.get("metadata", {}).get("transcript", "")))
                 elif kind == "Error":
                     raise SpeechmaticsError(f"{m.get('type')}: {m.get('reason')}")
                 elif kind == "Warning":
@@ -587,6 +682,9 @@ async def transcribe(key, settings, audio_chunks, on_partial, on_ready=lambda: N
             await sender
         finally:
             sender.cancel()
+    if gate.on:
+        text, gate.dropped = gate.text(words)
+        return text
     return tidy(" ".join(finals))
 
 
@@ -597,8 +695,14 @@ async def transcribe_deepgram(key, settings, audio_chunks, on_partial, on_ready=
         "model": ((ACCOUNT.me or {}).get("models") or {}).get("deepgram", "nova-3") if key.startswith("eyJ") else "nova-3",
         "language": settings["language"], "encoding": "linear16", "sample_rate": RATE,
         "channels": 1, "smart_format": "true", "punctuate": "true", "interim_results": "true", "endpointing": 400,
+        **({"diarize": "true"} if settings.get("my_voice_only", True) else {}),
     })
-    finals = []
+    gate = settings.get("_gate") or VoiceGate(settings.get("my_voice_only", True))
+    finals, words = [], []
+
+    def dg_words(alt):
+        return [{"text": w.get("punctuated_word") or w.get("word", ""), "speaker": w.get("speaker"),
+                 "start": w.get("start", 0), "end": w.get("end", 0), "glue": False} for w in alt.get("words", [])]
     async with connect(f"wss://api.deepgram.com/v1/listen?{params}",
                        additional_headers={"Authorization": f"Bearer {key}" if key.startswith("eyJ") else f"Token {key}"},
                        max_size=None, open_timeout=8) as ws:          # "eyJ...": a short-lived key from Sondar
@@ -606,6 +710,7 @@ async def transcribe_deepgram(key, settings, audio_chunks, on_partial, on_ready=
 
         async def send():
             while (chunk := await audio_chunks.get()) is not None:
+                gate.heard_audio(chunk)
                 await ws.send(chunk)
             await ws.send(json.dumps({"type": "CloseStream"}))   # Deepgram sends the last words, then closes
 
@@ -615,8 +720,15 @@ async def transcribe_deepgram(key, settings, audio_chunks, on_partial, on_ready=
                 m = json.loads(raw)
                 if m.get("type") != "Results":
                     continue
-                text = tidy(m["channel"]["alternatives"][0].get("transcript", ""))
-                if m.get("is_final"):
+                alt = m["channel"]["alternatives"][0]
+                text = tidy(alt.get("transcript", ""))
+                if gate.on:
+                    if m.get("is_final"):
+                        words.extend(dg_words(alt))
+                        on_partial(gate.text(words)[0], "")
+                    else:
+                        on_partial(*gate.live(words, dg_words(alt)))
+                elif m.get("is_final"):
                     if text:
                         finals.append(text)
                     on_partial(" ".join(finals), "")
@@ -625,6 +737,9 @@ async def transcribe_deepgram(key, settings, audio_chunks, on_partial, on_ready=
             await sender
         finally:
             sender.cancel()
+    if gate.on:
+        text, gate.dropped = gate.text(words)
+        return text
     return tidy(" ".join(finals))
 
 
@@ -678,6 +793,9 @@ async def transcribe_mixed(keys, settings, audio_chunks, on_partial, on_ready=la
     engines = [(transcribe_deepgram if name == "deepgram" else transcribe, keys[name])
                for name in ("deepgram", "speechmatics") if keys.get(name)]
     queues = [asyncio.Queue() for _ in engines]
+    # each engine times its own words: one gate each; the first is the caller's, so it sees what was left out
+    first = settings.get("_gate") or VoiceGate(settings.get("my_voice_only", True))
+    gates = [first] + [VoiceGate(first.on) for _ in engines[1:]]
     audio = bytearray()
 
     async def fan_out():
@@ -700,14 +818,26 @@ async def transcribe_mixed(keys, settings, audio_chunks, on_partial, on_ready=la
     feeder = asyncio.create_task(fan_out())
     whisper_task = asyncio.create_task(whisper())
     quiet = lambda *a: None
-    results = await asyncio.gather(*[fn(key, {**settings, "language": "hi"}, q, on_partial if i == 0 else quiet,
-                                        on_ready) for i, ((fn, key), q) in enumerate(zip(engines, queues))],
+    results = await asyncio.gather(*[fn(key, {**settings, "language": "hi", "_gate": gates[i]}, q,
+                                        on_partial if i == 0 else quiet, on_ready)
+                                     for i, ((fn, key), q) in enumerate(zip(engines, queues))],
                                    return_exceptions=True)
+    left_out = next((g for g in gates if g.dropped), None)
+    if left_out and first is not left_out:
+        first.dropped = left_out.dropped
     versions = [r for r in results if isinstance(r, str) and r]
     errors = [r for r in results if isinstance(r, BaseException)]
     for e in errors:
         log(f"mixed: an engine failed: {e!r}")
-    if (w := await whisper_task):
+    w = await whisper_task
+    if left_out and w and keys.get("groq"):
+        # someone else spoke: Whisper heard them too, so hear the clip again with their parts silent
+        try:
+            w = await asyncio.to_thread(whisper_hindi, left_out.silence(bytes(audio)), keys)
+        except Exception as e:
+            log(f"mixed: whisper (your voice only) failed: {e!r}")
+            w = ""
+    if w:
         versions.append(w)
     if not versions:
         if errors:
@@ -1598,6 +1728,8 @@ class App:
 
     async def run(self, chunks, keys):
         settings = load_settings()
+        gate = VoiceGate(settings.get("my_voice_only", True))
+        settings["_gate"] = gate
         engine, language = listen_plan(settings, keys)
         live = {"on": True, "heard": 0.0, "seconds": 0.0}
         started = time.time()
@@ -1696,6 +1828,10 @@ class App:
                         else "Couldn't turn it into English. Pasted as heard.")
             self.last_text, self.last_keep_case = final, bool(mode) and note is None
             remember(final, "connection dropped, kept what was heard" if dropped else "")
+            if gate.dropped:
+                other = VoiceGate.join(gate.dropped)
+                log(f"left out {len(gate.dropped)} words from another voice")
+                remember(other, "another voice nearby: left out of what was pasted")
             await asyncio.to_thread(self.deliver, final, self.last_keep_case)
             if dropped:
                 pyperclip.copy(final)     # also on the clipboard, in case it didn't land where you wanted
@@ -2187,6 +2323,9 @@ def start_tray(root, app, ui_q):
         pystray.MenuItem(lambda i: ACCOUNT.summary(), None, enabled=False, visible=signed),
         pystray.MenuItem("Sign in...", sign_in, visible=lambda i: not signed()),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Only my voice", lambda: save_json(SETTINGS_FILE, {**load_settings(),
+                         "my_voice_only": not load_settings().get("my_voice_only", True)}),
+                         checked=lambda i: load_settings().get("my_voice_only", True)),
         pystray.MenuItem("Recent dictations", lambda: open_history()),
         pystray.MenuItem("Meeting notes", meetings),
         pystray.MenuItem("Modes", modes),

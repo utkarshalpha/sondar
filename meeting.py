@@ -546,8 +546,9 @@ class Meeting:
                     return
                 if not self.running:
                     continue
-            except S.FreeLimit:
-                self.note("Free plan: 3 meetings a week. Upgrade for more", 10)
+            except S.FreeLimit as e:
+                self.note("Your Sondar account is paused. See the tray menu." if e.reason == "paused"
+                          else "Free plan's weekly meetings are used up. Upgrade for more", 10)
                 return
             except S.SignedOut:
                 self.note("Signed out: sign in again from the tray to keep taking notes", 10)

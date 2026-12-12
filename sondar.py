@@ -290,6 +290,10 @@ ENGINES = {"speechmatics": "Speechmatics", "deepgram": "Deepgram"}
 
 def friendly(err, engine="speechmatics"):
     if isinstance(err, FreeLimit):
+        if err.reason == "paused":
+            return "Your Sondar account is paused. See the tray menu."
+        if err.reason == "busy":
+            return "Sondar's free plan is busy this month. Upgrade at sondar.app"
         return "Free words used up for this week. Upgrade at sondar.app"
     if isinstance(err, SignedOut):
         return "You're signed out. Sign in again from the tray menu."
@@ -319,7 +323,11 @@ class SignedOut(Exception):
 
 
 class FreeLimit(Exception):
-    pass
+    """402 from Sondar's server. The reason: free_limit, free_meetings, paused (by Sondar) or busy (Sondar's
+    monthly limit for Free accounts was reached)."""
+    def __init__(self, reason="free_limit"):
+        super().__init__(reason)
+        self.reason = reason
 
 
 class _CREDENTIAL(ctypes.Structure):
@@ -469,7 +477,11 @@ class Account:
                 if e.code == 401 and attempt == 0:
                     continue
                 if e.code == 402:
-                    raise FreeLimit() from e
+                    try:
+                        reason = json.loads(e.read() or b"{}").get("error") or "free_limit"
+                    except ValueError:
+                        reason = "free_limit"
+                    raise FreeLimit(reason) from e
                 raise
 
     def refresh_me(self):
@@ -481,12 +493,13 @@ class Account:
             log(f"account: {e!r}")
         return self.me
 
-    def speech_keys(self, engines):
+    def speech_keys(self, engines, dictation=None):
         """Short-lived keys (30-60 s) for this dictation's engines, fetched at the same time."""
         from concurrent.futures import ThreadPoolExecutor
         self.token()                              # refresh once here, not in two threads at the same time
         with ThreadPoolExecutor(len(engines)) as pool:
-            futures = {e: pool.submit(self.call, "POST", "/api/speech/token", {"engine": e}, None, None, 8)
+            futures = {e: pool.submit(self.call, "POST", "/api/speech/token",
+                                      {"engine": e, **({"dictation": dictation} if dictation else {})}, None, None, 8)
                        for e in engines}
         out = {}
         for engine, f in futures.items():
@@ -580,7 +593,9 @@ async def transcribe(key, settings, audio_chunks, on_partial, on_ready=lambda: N
 async def transcribe_deepgram(key, settings, audio_chunks, on_partial, on_ready=lambda: None):
     """Same contract as transcribe(), on Deepgram Nova-3."""
     params = urllib.parse.urlencode({
-        "model": "nova-3", "language": settings["language"], "encoding": "linear16", "sample_rate": RATE,
+        # signed in: the model picked on Sondar's owner console; own key: Nova-3
+        "model": ((ACCOUNT.me or {}).get("models") or {}).get("deepgram", "nova-3") if key.startswith("eyJ") else "nova-3",
+        "language": settings["language"], "encoding": "linear16", "sample_rate": RATE,
         "channels": 1, "smart_format": "true", "punctuate": "true", "interim_results": "true", "endpointing": 400,
     })
     finals = []
@@ -708,7 +723,7 @@ class RateLimited(Exception):
     pass
 
 
-def groq(system, text, keys, settings, timeout=8, effort="low"):
+def groq(system, text, keys, settings, timeout=8, effort="low", task="cleanup"):
     """One Groq chat call on the dictation. Returns the reply text, tidied. If the main model is over Groq's
     per-minute limit (8,000 tokens on the free plan), the backup model answers at once instead; only if both are
     full does it wait a moment and try once more. Raises RateLimited or a network error if nothing works."""
@@ -726,7 +741,8 @@ def groq(system, text, keys, settings, timeout=8, effort="low"):
             try:
                 if keys["groq"] == CLOUD:          # signed in: Sondar's server holds the Groq key and counts words
                     reply = ACCOUNT.call("POST", "/api/ai/chat", payload, timeout=timeout,
-                                         headers={"X-Sondar-Dictation": keys.get("dictation", "")})
+                                         headers={"X-Sondar-Dictation": keys.get("dictation", ""), "X-Sondar-Task": task,
+                                                  "X-Sondar-Seconds": f"{keys.get('seconds', 0):.1f}"})
                 else:
                     req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions",
                                                  data=json.dumps(payload).encode(), headers={
@@ -785,7 +801,7 @@ def rewrite(text, keys, settings, mode):
         times += 1
         extra_prompt = MIXED_NOTE + (SEVERAL_HEARD if send != text else "")
     try:
-        out = groq(MODES[mode]["prompt"] + extra_prompt, send, keys, settings, timeout=15, effort="medium")
+        out = groq(MODES[mode]["prompt"] + extra_prompt, send, keys, settings, timeout=15, effort="medium", task="rewrite")
         out = out.replace("**", "")
         wrote_code = "```" in out and "```" not in text
         if out and not wrote_code and len(out) < len(text) * times + extra:
@@ -1625,7 +1641,7 @@ class App:
                 # Audio is queued from the first moment, so words said while connecting are kept.
                 if keys.get("groq") == CLOUD:
                     wanted = ["deepgram", "speechmatics"] if mixed(settings) else [settings["engine"]]
-                    keys.update(await asyncio.to_thread(ACCOUNT.speech_keys, wanted))
+                    keys.update(await asyncio.to_thread(ACCOUNT.speech_keys, wanted, keys.get("dictation")))
                     engine, language = listen_plan(settings, keys)
                     if not keys.get(engine):
                         raise ConnectionError("Can't reach Sondar's server")
@@ -1666,6 +1682,7 @@ class App:
             self.pill.idle()
         else:
             play("lost" if dropped else "stop")
+            keys["seconds"] = live["seconds"]        # how long you spoke, for Sondar's usage page
             self.pill.processing()
             with self.lock:
                 self.decided = True

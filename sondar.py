@@ -60,6 +60,9 @@ KEYS_FILE = os.path.join(HOME, "keys.json")
 SETTINGS_FILE = os.path.join(HOME, "settings.json")
 USAGE_FILE = os.path.join(HOME, "usage.json")
 LOG_FILE = os.path.join(HOME, "log.txt")
+HISTORY_FILE = os.path.join(HOME, "recent dictations.txt")   # newest first; the tray's "Recent dictations"
+LIVE_FILE = os.path.join(HOME, "dictating-now.txt")          # what is being heard, so a crash or restart loses nothing
+HISTORY_KEEP = 200
 OPEN_SETTINGS_FLAG = os.path.join(HOME, "open-settings")
 STARTUP_LNK = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs\Startup\Sondar.lnk")
 STARTMENU_LNK = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs\Sondar.lnk")
@@ -978,9 +981,19 @@ def make_sounds():
         parts.append((np.sin(2 * np.pi * f * t) + .25 * np.sin(4 * np.pi * f * t)) * np.minimum(1, t / .004) * np.exp(-t * 34) * .16)
     write("error", np.concatenate(parts))
 
+    def notes(seq, vol):
+        out = []
+        for f, d in seq:
+            t = np.arange(int(sr * d)) / sr
+            out.append((np.sin(2 * np.pi * f * t) + .2 * np.sin(4 * np.pi * f * t)) * np.minimum(1, t / .004) * np.exp(-t * 26) * vol)
+        return np.concatenate(out)
+    write("open", notes(((523, .07), (784, .11)), .17))           # rising: Sondar is listening
+    write("close", notes(((784, .07), (523, .11)), .17))          # falling: done, text on its way
+    write("lost", notes(((659, .09), (494, .09), (330, .2)), .26))  # three falling, louder: stopped by accident
+
 
 def play(name):
-    name = "tap" if name in ("start", "stop") else name
+    name = {"start": "open", "stop": "close"}.get(name, name)
     winsound.PlaySound(os.path.join(HOME, f"{name}.wav"), winsound.SND_FILENAME | winsound.SND_ASYNC)
 
 
@@ -1422,6 +1435,7 @@ class App:
     def toggle_meeting(self):
         """Alt+Shift+M or the tray: start meeting notes, or end them. Runs on the Tk thread."""
         if self.meeting:
+            play("stop")
             threading.Thread(target=self.meeting.end, daemon=True).start()
             return
         if not (ACCOUNT.signed_in() or load_keys().get("deepgram")):
@@ -1434,6 +1448,7 @@ class App:
             self.meeting = None
             self.pill.message("Couldn't start meeting notes: is a microphone connected?", "error", 5)
             return
+        play("start")
         self.pill.message("Meeting notes on: tell people you're taking notes", "info", 4)
         if self.icon:
             self.icon.update_menu()
@@ -1570,6 +1585,15 @@ class App:
         engine, language = listen_plan(settings, keys)
         live = {"on": True, "heard": 0.0, "seconds": 0.0}
         started = time.time()
+        words = {"final": "", "partial": "", "saved": 0.0}
+
+        def on_words(final, partial):
+            """Live words: shown on the pill, and written to disk once a second so nothing can be lost."""
+            words["final"], words["partial"] = final, partial
+            self.pill.set_words(final, partial)
+            if time.time() - words["saved"] > 1.0:
+                words["saved"] = time.time()
+                keep_live((final + " " + partial).strip())
 
         def on_audio(data, frames, t, status):
             if not live["on"]:
@@ -1606,10 +1630,10 @@ class App:
                     if not keys.get(engine):
                         raise ConnectionError("Can't reach Sondar's server")
                 if mixed(settings):
-                    text = await transcribe_mixed(keys, settings, chunks, self.pill.set_words, self.pill.set_live)
+                    text = await transcribe_mixed(keys, settings, chunks, on_words, self.pill.set_live)
                 else:
                     text = await transcribe_with(engine)(keys[engine], {**settings, "language": language}, chunks,
-                                                         self.pill.set_words, self.pill.set_live)
+                                                         on_words, self.pill.set_live)
         except Exception as e:
             error = e
         live["on"] = False
@@ -1617,19 +1641,31 @@ class App:
         mute_timer.cancel()
         self.mute.off()
         add_usage(live["seconds"])
+        dropped = None
+        heard_so_far = tidy((words["final"] + " " + words["partial"]).strip())
+        if error and heard_so_far and not self.cancelled:
+            # The connection dropped mid-dictation: keep and paste everything heard up to then.
+            log(f"error: {error!r} (kept {len(heard_so_far)} chars heard before it)")
+            text, error = heard_so_far, None
+            dropped = "Connection dropped. Pasted what was heard up to then."
         if error:
             log(f"error: {error!r}")
-            play("error")
+            play("lost")
             self.pill.idle()
             self.pill.message(friendly(error, engine), "error", 5)
         elif self.cancelled:
-            play("stop")
             self.pill.idle()
+            if heard_so_far:          # Esc (maybe pressed in another app) or another key: the words stay yours
+                play("lost")
+                pyperclip.copy(heard_so_far)
+                self.pill.message("Stopped. What you said is on the clipboard: Ctrl+V", "error", 6)
+            else:
+                play("stop")
         elif not text:
             play("stop")
             self.pill.idle()
         else:
-            play("stop")
+            play("lost" if dropped else "stop")
             self.pill.processing()
             with self.lock:
                 self.decided = True
@@ -1642,9 +1678,16 @@ class App:
                 note = ("Hindi to English needs a Groq key. Pasted as heard." if not keys.get("groq")
                         else "Couldn't turn it into English. Pasted as heard.")
             self.last_text, self.last_keep_case = final, bool(mode) and note is None
+            remember(final, "connection dropped, kept what was heard" if dropped else "")
             await asyncio.to_thread(self.deliver, final, self.last_keep_case)
+            if dropped:
+                pyperclip.copy(final)     # also on the clipboard, in case it didn't land where you wanted
+            note = ("Connection dropped. Pasted what was heard, also on the clipboard." if dropped else note)
             if note:
-                self.pill.message(note, "error", 4)
+                self.pill.message(note, "error", 5)
+        if self.cancelled and heard_so_far:
+            remember(heard_so_far, "cancelled")
+        keep_live("")
         with self.lock:
             self.state = "idle"
         self.refresh_usage(delay=5)
@@ -1669,6 +1712,53 @@ class App:
         pyperclip.copy(text)
         self.pill.idle()
         self.pill.show_card(text)
+
+
+# ---------------------------------------------------------------- never lose a dictation
+
+def remember(text, note=""):
+    """Add a dictation to 'recent dictations.txt' (newest first, last 200 kept)."""
+    if not text.strip():
+        return
+    try:
+        old = open(HISTORY_FILE, encoding="utf-8").read() if os.path.exists(HISTORY_FILE) else ""
+        entries = [e for e in old.split("\n\n---\n\n") if e.strip()][:HISTORY_KEEP - 1]
+        head = time.strftime("%d %b %Y, %H:%M") + (f"  ({note})" if note else "")
+        with open(HISTORY_FILE + ".tmp", "w", encoding="utf-8") as f:
+            f.write("\n\n---\n\n".join([f"{head}\n{text.strip()}"] + entries) + "\n")
+        os.replace(HISTORY_FILE + ".tmp", HISTORY_FILE)
+    except Exception as e:
+        log(f"history: {e!r}")
+
+
+def keep_live(text):
+    try:
+        with open(LIVE_FILE, "w", encoding="utf-8") as f:
+            f.write(text)
+    except Exception:
+        pass
+
+
+def recover_unfinished(app):
+    """At start-up: words from a dictation that a crash, restart or power cut stopped are put in the history."""
+    try:
+        text = open(LIVE_FILE, encoding="utf-8").read().strip() if os.path.exists(LIVE_FILE) else ""
+        if os.path.exists(LIVE_FILE):
+            os.remove(LIVE_FILE)
+    except Exception:
+        return
+    if text:
+        remember(text, "stopped before it was pasted: recovered")
+        log(f"recovered an unfinished dictation ({len(text)} chars)")
+        pyperclip.copy(text)
+        play("lost")
+        app.pill.message("Sondar restarted while you were talking. Your words are on the clipboard: Ctrl+V", "error", 8)
+
+
+def open_history():
+    if not os.path.exists(HISTORY_FILE):
+        remember("Your dictations will appear here, newest first.", "")
+    os.startfile(HISTORY_FILE)
 
 
 # ---------------------------------------------------------------- watchdog
@@ -1721,6 +1811,33 @@ def screen_unlocked():
         user32.CloseDesktop(ctypes.c_void_p(h))
 
 
+def front_is_admin():
+    """True if the window in front runs as administrator (or we can't tell). Windows' UIPI then drops our
+    injected test key before any hook sees it, which looks exactly like a dead hook."""
+    try:
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+        if not pid.value:
+            return False
+        h = kernel32.OpenProcess(0x1000, False, pid.value)          # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return True
+        try:
+            tok = wt.HANDLE()
+            if not ctypes.windll.advapi32.OpenProcessToken(h, 0x0008, ctypes.byref(tok)):   # TOKEN_QUERY
+                return True
+            try:
+                elevated, size = wt.DWORD(), wt.DWORD()
+                ok = ctypes.windll.advapi32.GetTokenInformation(tok, 20, ctypes.byref(elevated), 4, ctypes.byref(size))
+                return bool(ok and elevated.value)
+            finally:
+                kernel32.CloseHandle(tok)
+        finally:
+            kernel32.CloseHandle(h)
+    except Exception:
+        return False
+
+
 def hook_alive(app, wait=1.5):
     """Send an invisible, unassigned key (VK 0xE8) and see whether our keyboard hook hears it. Windows silently
     removes a hook that once answered too slowly (a busy or just-woken PC), and then Ctrl+Win does nothing."""
@@ -1739,6 +1856,7 @@ def watchdog(app, check=3.0, frozen_after=10.0, hook_every=30.0):
     """Restart Sondar if the pill stops drawing for 10 s, or if the keyboard hook has died, while the PC is
     awake. Never mid-dictation (unless frozen a full minute), and a gap caused by sleep is not counted."""
     last_check = last_hook = time.time()
+    misses = 0
     while True:
         time.sleep(check)
         now = time.time()
@@ -1753,9 +1871,18 @@ def watchdog(app, check=3.0, frozen_after=10.0, hook_every=30.0):
         if frozen > frozen_after and (app.state == "idle" or frozen > 60):
             log(f"pill frozen for {frozen:.0f}s: restarting Sondar")
             relaunch()
-        if app.state == "idle" and now - last_hook > hook_every:
+        if app.state == "idle" and now - last_hook > hook_every and not app.meeting:
             last_hook = now
+            if front_is_admin():
+                continue          # Windows blocks our test key from reaching an admin window: the test would lie
             if screen_unlocked() and not hook_alive(app) and not hook_alive(app) and screen_unlocked():
+                misses += 1
+                log(f"keyboard hook test failed ({misses} of 3)")
+            else:
+                misses = 0
+            # Only after 3 failed tests in a row, and never once a dictation has started (Ctrl+Win still works
+            # most of the time when the test fails, so the words being spoken matter more than the test)
+            if misses >= 3 and app.state == "idle" and not app.held and time.time() - app.press_t > 10:
                 log("keyboard hook lost: restarting Sondar")
                 relaunch()
 
@@ -2043,6 +2170,7 @@ def start_tray(root, app, ui_q):
         pystray.MenuItem(lambda i: ACCOUNT.summary(), None, enabled=False, visible=signed),
         pystray.MenuItem("Sign in...", sign_in, visible=lambda i: not signed()),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Recent dictations", lambda: open_history()),
         pystray.MenuItem("Meeting notes", meetings),
         pystray.MenuItem("Modes", modes),
         pystray.MenuItem("Microphone", pystray.Menu(mic_items)),
@@ -2164,6 +2292,7 @@ def main():
     if "--settings" in sys.argv or not (ACCOUNT.signed_in() or load_keys()[load_settings()["engine"]]):
         root.after(200, open_settings, root, app)
     root.after(300, poll)
+    root.after(1500, recover_unfinished, app)
     threading.Thread(target=watchdog, args=(app,), daemon=True).start()
     log("restarted after a freeze" if "--restart" in sys.argv else "started")
     root.mainloop()

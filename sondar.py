@@ -280,7 +280,13 @@ ENGINES = {"speechmatics": "Speechmatics", "deepgram": "Deepgram"}
 
 
 def friendly(err, engine="speechmatics"):
+    if isinstance(err, FreeLimit):
+        return "Free words used up for this week. Upgrade at sondar.app"
+    if isinstance(err, SignedOut):
+        return "You're signed out. Sign in again from the tray menu."
     name, s = ENGINES[engine], str(err).lower()
+    if "sondar" in s:
+        return "Can't reach Sondar. Check your internet."
     if any(w in s for w in ("not_authorised", "401", "403", "unauthor", "forbidden")):
         return f"{name} key not working. Update it in Settings."
     if "concurrent" in s:
@@ -290,6 +296,209 @@ def friendly(err, engine="speechmatics"):
     if any(w in s for w in ("getaddrinfo", "timed out", "timeout", "connect")):
         return f"Can't reach {name}. Check your internet."
     return f"Dictation failed: {err}"
+
+
+# ---------------------------------------------------------------- Sondar account (sign in, no API keys)
+
+SERVER = os.environ.get("SONDAR_SERVER", "http://localhost:3000").rstrip("/")
+CLOUD = "@cloud"                     # in keys["groq"]: Groq calls go through Sondar's server
+CRED_TARGET = "Sondar/session"       # the refresh token's name in Windows Credential Manager
+
+
+class SignedOut(Exception):
+    pass
+
+
+class FreeLimit(Exception):
+    pass
+
+
+class _CREDENTIAL(ctypes.Structure):
+    _fields_ = [("Flags", wt.DWORD), ("Type", wt.DWORD), ("TargetName", wt.LPWSTR), ("Comment", wt.LPWSTR),
+                ("LastWritten", wt.FILETIME), ("CredentialBlobSize", wt.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)), ("Persist", wt.DWORD),
+                ("AttributeCount", wt.DWORD), ("Attributes", ctypes.c_void_p), ("TargetAlias", wt.LPWSTR),
+                ("UserName", wt.LPWSTR)]
+
+
+_advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+
+
+def cred_read():
+    """The refresh token, kept by Windows Credential Manager (encrypted for this Windows user), or None."""
+    p = ctypes.POINTER(_CREDENTIAL)()
+    if not _advapi.CredReadW(CRED_TARGET, 1, 0, ctypes.byref(p)):
+        return None
+    try:
+        return bytes(p.contents.CredentialBlob[:p.contents.CredentialBlobSize]).decode()
+    finally:
+        _advapi.CredFree(p)
+
+
+def cred_write(secret):
+    blob = secret.encode()
+    buf = (ctypes.c_ubyte * len(blob)).from_buffer_copy(blob)
+    c = _CREDENTIAL(Type=1, TargetName=CRED_TARGET, CredentialBlobSize=len(blob),
+                    CredentialBlob=ctypes.cast(buf, ctypes.POINTER(ctypes.c_ubyte)), Persist=2, UserName="sondar")
+    if not _advapi.CredWriteW(ctypes.byref(c), 0):
+        raise OSError(ctypes.get_last_error(), "CredWrite failed")
+
+
+def cred_delete():
+    _advapi.CredDeleteW(CRED_TARGET, 1, 0)
+
+
+class Account:
+    """Sign in with a Sondar account (OAuth 2.0 for native apps with PKCE). The browser does the sign-in; this
+    PC only keeps a single-use refresh token in Credential Manager and a 10-minute access token in memory.
+    The real speech and AI keys stay on Sondar's server."""
+
+    def __init__(self):
+        self.lock = threading.Lock()          # one refresh at a time: a refresh token works only once
+        self.access, self.access_until = None, 0.0
+        self.me = None                        # {"email", "plan_name", "org", "words_this_week", ...}
+
+    def signed_in(self):
+        return cred_read() is not None
+
+    # -- sign in -----------------------------------------------------------
+    def sign_in(self, timeout=300):
+        """Blocking. Opens the browser and waits for it to come back. Returns (ok, message)."""
+        import base64, hashlib, secrets, socket, http.server
+        verifier = secrets.token_urlsafe(64)[:96]
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        state = secrets.token_urlsafe(24)
+        got = {}
+        done = threading.Event()
+
+        class Callback(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                q = urllib.parse.urlparse(self.path)
+                args = dict(urllib.parse.parse_qsl(q.query))
+                ok = q.path == "/callback" and args.get("state") == state and args.get("code")
+                if ok:
+                    got["code"] = args["code"]
+                self.send_response(302)
+                self.send_header("Location", f"{SERVER}/desktop/done" + ("" if ok else "?error=1"))
+                self.end_headers()
+                if ok:
+                    done.set()
+
+            def log_message(self, *a):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Callback)       # loopback only, a random free port
+        redirect = f"http://127.0.0.1:{server.server_port}/callback"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            webbrowser.open(f"{SERVER}/desktop/authorize?" + urllib.parse.urlencode({
+                "client_id": "sondar-desktop", "redirect_uri": redirect, "code_challenge": challenge,
+                "code_challenge_method": "S256", "state": state, "device": socket.gethostname()}))
+            if not done.wait(timeout):
+                return False, "Sign-in timed out. Try again."
+        finally:
+            server.shutdown()
+        try:
+            t = self._post_token({"grant_type": "authorization_code", "code": got["code"],
+                                  "code_verifier": verifier, "redirect_uri": redirect})
+        except Exception as e:
+            log(f"sign-in failed: {e!r}")
+            return False, "Sign-in failed. Try again."
+        self._keep(t)
+        self.refresh_me()
+        return True, f"Signed in as {self.me['email']}" if self.me else "Signed in"
+
+    def sign_out(self):
+        try:
+            if self.signed_in():
+                self.call("POST", "/api/desktop/logout", {})
+        except Exception as e:
+            log(f"sign-out: {e!r}")
+        cred_delete()
+        self.access, self.access_until, self.me = None, 0.0, None
+
+    # -- tokens ------------------------------------------------------------
+    def _post_token(self, fields):
+        req = urllib.request.Request(f"{SERVER}/api/desktop/token", data=urllib.parse.urlencode(fields).encode(),
+                                     headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "sondar"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+
+    def _keep(self, t):
+        cred_write(t["refresh_token"])
+        self.access, self.access_until = t["access_token"], time.time() + t["expires_in"] - 60
+
+    def token(self, force=False):
+        with self.lock:
+            if self.access and not force and time.time() < self.access_until:
+                return self.access
+            rt = cred_read()
+            if not rt:
+                raise SignedOut()
+            try:
+                self._keep(self._post_token({"grant_type": "refresh_token", "refresh_token": rt}))
+            except urllib.error.HTTPError as e:
+                if e.code in (400, 401):                     # revoked, expired or already used: signed out
+                    cred_delete()
+                    self.access, self.me = None, None
+                    raise SignedOut() from e
+                raise
+            return self.access
+
+    def call(self, method, path, body=None, raw=None, headers=None, timeout=15):
+        """Calls Sondar's server. Returns the parsed JSON; raises HTTPError (429 etc.), FreeLimit or SignedOut."""
+        for attempt in range(2):
+            h = {"Authorization": f"Bearer {self.token(force=attempt == 1)}", "User-Agent": "sondar", **(headers or {})}
+            data = raw
+            if body is not None:
+                data, h["Content-Type"] = json.dumps(body).encode(), "application/json"
+            req = urllib.request.Request(f"{SERVER}{path}", data=data, headers=h, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return json.load(r)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    continue
+                if e.code == 402:
+                    raise FreeLimit() from e
+                raise
+
+    def refresh_me(self):
+        try:
+            self.me = self.call("GET", "/api/desktop/me")
+        except SignedOut:
+            self.me = None
+        except Exception as e:
+            log(f"account: {e!r}")
+        return self.me
+
+    def speech_keys(self, engines):
+        """Short-lived keys (30-60 s) for this dictation's engines, fetched at the same time."""
+        from concurrent.futures import ThreadPoolExecutor
+        self.token()                              # refresh once here, not in two threads at the same time
+        with ThreadPoolExecutor(len(engines)) as pool:
+            futures = {e: pool.submit(self.call, "POST", "/api/speech/token", {"engine": e}, None, None, 8)
+                       for e in engines}
+        out = {}
+        for engine, f in futures.items():
+            try:
+                out[engine] = f.result()["token"]
+            except (FreeLimit, SignedOut):
+                raise
+            except Exception as e:
+                log(f"speech key for {engine}: {e!r}")
+        return out
+
+    def summary(self):
+        m = self.me
+        if not m:
+            return "Signed in" if self.signed_in() else "Not signed in"
+        if m.get("free_words_per_week"):
+            return f"Free plan: {m['words_this_week']:,} of {m['free_words_per_week']:,} words this week"
+        return f"{m['plan_name']} plan" + (f" · {m['org']}" if m.get("org") else "") + f" · {m['words_this_week']:,} words this week"
+
+
+ACCOUNT = Account()
 
 
 def tidy(text):
@@ -367,7 +576,8 @@ async def transcribe_deepgram(key, settings, audio_chunks, on_partial, on_ready=
     })
     finals = []
     async with connect(f"wss://api.deepgram.com/v1/listen?{params}",
-                       additional_headers={"Authorization": f"Token {key}"}, max_size=None, open_timeout=8) as ws:
+                       additional_headers={"Authorization": f"Bearer {key}" if key.startswith("eyJ") else f"Token {key}"},
+                       max_size=None, open_timeout=8) as ws:          # "eyJ...": a short-lived key from Sondar
         on_ready()
 
         async def send():
@@ -420,6 +630,11 @@ def whisper_hindi(audio, keys):
     with wave.open(buf, "wb") as w:
         w.setnchannels(1), w.setsampwidth(2), w.setframerate(RATE)
         w.writeframes(audio)
+    if keys.get("groq") == CLOUD:                  # through Sondar's server, up to about 2 minutes
+        if len(buf.getvalue()) > 4 * 1024 * 1024:
+            return ""
+        out = ACCOUNT.call("POST", "/api/ai/whisper", raw=buf.getvalue(), headers={"Content-Type": "audio/wav"}, timeout=25)
+        return tidy(out.get("text", ""))
     b = "sondar" + uuid.uuid4().hex
     parts = [f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
              for k, v in (("model", "whisper-large-v3"), ("language", "hi"), ("temperature", "0"))]
@@ -492,18 +707,24 @@ def groq(system, text, keys, settings, timeout=8, effort="low"):
     wait = 0.0
     for attempt in range(2):
         for model in models:
-            body = json.dumps({
+            payload = {
                 "model": model,
                 "messages": [{"role": "system", "content": system},
                              {"role": "user", "content": f"<dictation>{text}</dictation>"}],
                 "temperature": 0,
                 "reasoning_effort": effort,
-            }).encode()
-            req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions", data=body, headers={
-                "Authorization": f"Bearer {keys['groq']}", "Content-Type": "application/json", "User-Agent": "sondar"})
+            }
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as r:
-                    out = json.load(r)["choices"][0]["message"]["content"].strip()
+                if keys["groq"] == CLOUD:          # signed in: Sondar's server holds the Groq key and counts words
+                    reply = ACCOUNT.call("POST", "/api/ai/chat", payload, timeout=timeout,
+                                         headers={"X-Sondar-Dictation": keys.get("dictation", "")})
+                else:
+                    req = urllib.request.Request("https://api.groq.com/openai/v1/chat/completions",
+                                                 data=json.dumps(payload).encode(), headers={
+                        "Authorization": f"Bearer {keys['groq']}", "Content-Type": "application/json", "User-Agent": "sondar"})
+                    with urllib.request.urlopen(req, timeout=timeout) as r:
+                        reply = json.load(r)
+                out = reply["choices"][0]["message"]["content"].strip()
             except urllib.error.HTTPError as e:
                 if e.code != 429:
                     raise
@@ -1267,6 +1488,13 @@ class App:
         """Ask Speechmatics / Deepgram for fresh numbers; `then` runs (on the UI thread) when they are in."""
         def work():
             time.sleep(delay)
+            if ACCOUNT.signed_in():
+                ACCOUNT.refresh_me()
+                if self.icon:
+                    self.icon.update_menu()
+                if then:
+                    self.root.after(0, then)
+                return
             keys = load_keys()
             if keys["speechmatics"]:
                 mins = account_minutes(keys["speechmatics"])
@@ -1282,8 +1510,10 @@ class App:
     def start(self, mode):
         keys, settings = load_keys(), load_settings()
         engine = listen_plan(settings, keys)[0]
-        if not keys[engine]:
-            self.pill.message(f"Add your {ENGINES[engine]} key in Settings", "error", 4)
+        if ACCOUNT.signed_in():           # the server gives this dictation its own short-lived keys in run()
+            keys = {"deepgram": "", "speechmatics": "", "groq": CLOUD, "dictation": str(uuid.uuid4())}
+        elif not keys[engine]:
+            self.pill.message("Sign in from the tray menu, or add your own keys in Settings", "error", 4)
             self.root.after(0, open_settings, self.root, self)
             return
         self.state, self.cancelled, self.rewrite, self.decided = mode, False, None, False
@@ -1342,6 +1572,12 @@ class App:
             with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=640,
                                    device=mic_index(settings["mic"]), callback=on_audio):
                 # Audio is queued from the first moment, so words said while connecting are kept.
+                if keys.get("groq") == CLOUD:
+                    wanted = ["deepgram", "speechmatics"] if mixed(settings) else [settings["engine"]]
+                    keys.update(await asyncio.to_thread(ACCOUNT.speech_keys, wanted))
+                    engine, language = listen_plan(settings, keys)
+                    if not keys.get(engine):
+                        raise ConnectionError("Can't reach Sondar's server")
                 if mixed(settings):
                     text = await transcribe_mixed(keys, settings, chunks, self.pill.set_words, self.pill.set_live)
                 else:
@@ -1594,7 +1830,50 @@ def open_settings(root, app=None):
         if hint:
             tk.Label(body, text=hint, font=FS, bg="#f3f3f3", fg="#6b6b6b").pack(anchor="w", pady=(0, 4))
 
-    tk.Label(body, text="Speech engine", font=FB, bg="#f3f3f3", fg="#1a1a1a").pack(anchor="w", pady=(10, 2))
+    tk.Label(body, text="Sondar account", font=FB, bg="#f3f3f3", fg="#1a1a1a").pack(anchor="w", pady=(0, 2))
+    arow = tk.Frame(body, bg="#f3f3f3")
+    arow.pack(fill="x")
+    acct = tk.Label(arow, text="", font=F, bg="#f3f3f3", fg="#1a1a1a", justify="left", anchor="w")
+    acct.pack(side="left", fill="x", expand=True)
+    abtn = ttk.Button(arow, width=10)
+    abtn.pack(side="right")
+
+    def show_account(busy=None):
+        if not win.winfo_exists():
+            return
+        if busy:
+            acct.configure(text=busy, fg="#6b6b6b")
+            abtn.state(["disabled"])
+            return
+        abtn.state(["!disabled"])
+        if ACCOUNT.signed_in():
+            acct.configure(text=f"{(ACCOUNT.me or {}).get('email', 'Signed in')}\n{ACCOUNT.summary()}", fg="#1a1a1a")
+            abtn.configure(text="Sign out", command=lambda: account_action(False))
+        else:
+            acct.configure(text="Sign in with your work account. No keys needed.", fg="#6b6b6b")
+            abtn.configure(text="Sign in", command=lambda: account_action(True))
+
+    def account_action(sign_in):
+        show_account("Finish signing in in your browser..." if sign_in else "Signing out...")
+
+        def work():
+            if sign_in:
+                ok, msg = ACCOUNT.sign_in()
+                if not ok:
+                    win.after(0, lambda: status.configure(text=msg, fg="#c42b1c"))
+            else:
+                ACCOUNT.sign_out()
+            if app and app.icon:
+                app.icon.update_menu()
+            win.after(0, show_account)
+        threading.Thread(target=work, daemon=True).start()
+
+    win.after(0, show_account)
+    if ACCOUNT.signed_in():
+        threading.Thread(target=lambda: (ACCOUNT.refresh_me(), win.after(0, show_account)), daemon=True).start()
+
+    tk.Label(body, text="Or use your own keys", font=FS, bg="#f3f3f3", fg="#6b6b6b").pack(anchor="w", pady=(14, 0))
+    tk.Label(body, text="Speech engine", font=FB, bg="#f3f3f3", fg="#1a1a1a").pack(anchor="w", pady=(4, 2))
     v_engine = tk.StringVar(value=s["engine"])
     erow = tk.Frame(body, bg="#f3f3f3")
     erow.pack(anchor="w")
@@ -1703,14 +1982,39 @@ def start_tray(root, app, ui_q):
         pystray.Menu.SEPARATOR,
         pystray.MenuItem("Use it with Ctrl+Shift+Win", None, enabled=False),
     )
+    signed = lambda i=None: ACCOUNT.signed_in()
+
+    def sign_in(icon, item):
+        def work():
+            ok, msg = ACCOUNT.sign_in()
+            app.pill.message(msg, "info" if ok else "error", 4)
+            icon.update_menu()
+        threading.Thread(target=work, daemon=True).start()
+
+    def sign_out(icon, item):
+        def work():
+            ACCOUNT.sign_out()
+            app.pill.message("Signed out", "info", 3)
+            icon.update_menu()
+        threading.Thread(target=work, daemon=True).start()
+
     menu = pystray.Menu(
+        pystray.MenuItem(lambda i: (ACCOUNT.me or {}).get("email", "Signed in"), None, enabled=False, visible=signed),
+        pystray.MenuItem(lambda i: ACCOUNT.summary(), None, enabled=False, visible=signed),
+        pystray.MenuItem("Sign in...", sign_in, visible=lambda i: not signed()),
+        pystray.Menu.SEPARATOR,
         pystray.MenuItem("Modes", modes),
         pystray.MenuItem("Microphone", pystray.Menu(mic_items)),
         pystray.MenuItem("Settings", lambda: ui_q.put("settings"), default=True),
+        pystray.MenuItem("Manage account", lambda: webbrowser.open(f"{SERVER}/dashboard"), visible=signed),
+        pystray.MenuItem("Sign out", sign_out, visible=signed),
+        pystray.Menu.SEPARATOR,
         pystray.MenuItem("Quit", lambda: ui_q.put("quit")),
     )
     icon = pystray.Icon("Sondar", make_icon(), tray_tip(), menu)
     threading.Thread(target=icon.run, daemon=True).start()
+    if ACCOUNT.signed_in():
+        threading.Thread(target=lambda: (ACCOUNT.refresh_me(), icon.update_menu()), daemon=True).start()
     return icon
 
 
@@ -1800,7 +2104,7 @@ def main():
             open_settings(root, app)
         root.after(300, poll)
 
-    if "--settings" in sys.argv or not load_keys()[load_settings()["engine"]]:
+    if "--settings" in sys.argv or not (ACCOUNT.signed_in() or load_keys()[load_settings()["engine"]]):
         root.after(200, open_settings, root, app)
     root.after(300, poll)
     threading.Thread(target=watchdog, args=(app,), daemon=True).start()

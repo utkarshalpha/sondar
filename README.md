@@ -65,6 +65,18 @@ In **Settings → Language you speak**, pick **Hindi + English (mixed)**. Then s
 - Turning it into English needs the Groq key. Without one, the words are pasted as heard and a note says why.
 - While recording, the pill shows a green **HI+EN** label.
 
+## Meeting notes (Alt + Shift + M)
+
+Press **Alt + Shift + M** when a meeting starts (or use **Meeting notes** in the tray menu). Press it again, or **End** on the overlay, when it's over.
+
+- **Everything said is written down**: you from the microphone, everyone else from the speakers, so it works with Google Meet, Zoom, Teams or any call app. Without headphones, lines that repeat what others just said are left out.
+- **Screenshots are offered, never forced.** When you share your screen and a new slide settles, a small card asks *Save a screenshot?* Press **Take**, **Skip**, or ignore it (it goes away after 12 seconds). **Alt + Shift + S** or the camera button takes one any time. *Offer screenshots* in the tray menu: when I share my screen (default), whenever slides change in a meeting, or never.
+- **Hidden from screen share.** The overlay in the top-right corner is excluded from screen capture and recordings (Windows 10 2004 or newer), and clicking it never takes focus from the meeting. Drag it to move it.
+- **Nothing is lost.** The transcript is saved every few seconds in `%USERPROFILE%\.sondar\meetings`. A meeting cut short by a crash is finished the next time Sondar starts.
+- **Notes when you end:** summary, decisions, action items and topics, in `notes.md` next to the transcript and screenshots. Signed in, the meeting is also saved to your Sondar account and opens on the website (turn that off on the website's Meetings page). Your meetings are private to you, even from your company's admins.
+
+Needs a Sondar account, or your own Deepgram key (and a Groq key for the notes). Tell people you're taking notes.
+
 ## Speech engines
 
 Bring your own key. Choose the engine in **Settings**:

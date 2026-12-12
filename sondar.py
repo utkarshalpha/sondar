@@ -7,6 +7,8 @@
                   Shift counts on either press: start with Ctrl+Win and stop with Ctrl+Shift+Win, or the reverse.
   Esc             cancel
   Alt+Shift+Z     paste the last dictation again
+  Alt+Shift+M     start / end meeting notes: the whole meeting written down, screenshots offered on new slides
+  Alt+Shift+S     during meeting notes: take a screenshot now
 
 Tray icon (by the clock): right-click for Modes, Microphone, Settings, Quit. Modes needs a Groq key.
 Files live in %USERPROFILE%\.sondar (keys.json, settings.json, usage.json, log.txt).
@@ -17,6 +19,8 @@ Files live in %USERPROFILE%\.sondar (keys.json, settings.json, usage.json, log.t
                                             transcribe a 16 kHz mono wav and print it
   python sondar.py --rewrite formal|prompt "some text"
                                             print the text rewritten in that mode
+  python sondar.py --meeting-preview out.png
+                                            draw the meeting overlay on a sample slide
 """
 import array
 import asyncio
@@ -47,6 +51,8 @@ import pyperclip
 import sounddevice as sd
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 from websockets.asyncio.client import connect
+
+import meeting
 
 # Not under AppData: the Microsoft Store Python silently redirects AppData writes into its own package folder.
 HOME = os.path.join(os.path.expanduser("~"), ".sondar")
@@ -1411,6 +1417,26 @@ class App:
         self.account_min = None    # Speechmatics account minutes this month, for the tray menu
         self.deepgram_bal = None   # Deepgram (amount, units)
         self.icon = None
+        self.meeting = None        # meeting notes, while they run
+
+    def toggle_meeting(self):
+        """Alt+Shift+M or the tray: start meeting notes, or end them. Runs on the Tk thread."""
+        if self.meeting:
+            threading.Thread(target=self.meeting.end, daemon=True).start()
+            return
+        if not (ACCOUNT.signed_in() or load_keys().get("deepgram")):
+            self.pill.message("Meeting notes need a Sondar account or a Deepgram key", "error", 5)
+            return
+        try:
+            self.meeting = meeting.Meeting(self)
+        except Exception as e:
+            log(f"meeting start: {e!r}")
+            self.meeting = None
+            self.pill.message("Couldn't start meeting notes: is a microphone connected?", "error", 5)
+            return
+        self.pill.message("Meeting notes on: tell people you're taking notes", "info", 4)
+        if self.icon:
+            self.icon.update_menu()
 
     # keys --------------------------------------------------------------
     def on_key(self, e):
@@ -1566,7 +1592,8 @@ class App:
                     self.finish()
 
         text, error = "", None
-        mute_timer = self.loop.call_later(0.25, self.mute.on)        # after the start click has played
+        # after the start click has played; never during meeting notes, which listen to the speakers
+        mute_timer = self.loop.call_later(0.25, lambda: None if self.meeting else self.mute.on())
         g = asyncio.create_task(guard())
         try:
             with sd.RawInputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=640,
@@ -1998,11 +2025,25 @@ def start_tray(root, app, ui_q):
             icon.update_menu()
         threading.Thread(target=work, daemon=True).start()
 
+    def pick_shots(value):
+        return lambda icon, item: threading.Thread(target=meeting.set_shot_suggest, args=(value,), daemon=True).start()
+
+    meetings = pystray.Menu(
+        pystray.MenuItem(lambda i: "End meeting notes    Alt+Shift+M" if app.meeting else "Start meeting notes    Alt+Shift+M",
+                         lambda: ui_q.put("meeting")),
+        pystray.MenuItem("Take a screenshot    Alt+Shift+S", lambda: threading.Thread(
+            target=app.meeting.take_now, daemon=True).start() if app.meeting else None, visible=lambda i: bool(app.meeting)),
+        pystray.MenuItem("Offer screenshots", pystray.Menu(
+            *(pystray.MenuItem(label, pick_shots(k), checked=lambda i, k=k: meeting.prefs()["shot_suggest"] == k, radio=True)
+              for k, label in meeting.SHOT_CHOICES.items()))),
+        pystray.MenuItem("Past meetings", lambda: meeting.past_meetings()),
+    )
     menu = pystray.Menu(
         pystray.MenuItem(lambda i: (ACCOUNT.me or {}).get("email", "Signed in"), None, enabled=False, visible=signed),
         pystray.MenuItem(lambda i: ACCOUNT.summary(), None, enabled=False, visible=signed),
         pystray.MenuItem("Sign in...", sign_in, visible=lambda i: not signed()),
         pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Meeting notes", meetings),
         pystray.MenuItem("Modes", modes),
         pystray.MenuItem("Microphone", pystray.Menu(mic_items)),
         pystray.MenuItem("Settings", lambda: ui_q.put("settings"), default=True),
@@ -2013,8 +2054,12 @@ def start_tray(root, app, ui_q):
     )
     icon = pystray.Icon("Sondar", make_icon(), tray_tip(), menu)
     threading.Thread(target=icon.run, daemon=True).start()
-    if ACCOUNT.signed_in():
-        threading.Thread(target=lambda: (ACCOUNT.refresh_me(), icon.update_menu()), daemon=True).start()
+    def start_up():
+        if ACCOUNT.signed_in():
+            ACCOUNT.refresh_me()
+            icon.update_menu()
+        meeting.finish_leftovers()           # meetings a crash cut short, or that couldn't be uploaded then
+    threading.Thread(target=start_up, daemon=True).start()
     return icon
 
 
@@ -2052,6 +2097,9 @@ def test_file(path):
 
 
 def main():
+    meeting.bind(sys.modules[__name__])
+    if "--meeting-preview" in sys.argv:
+        return meeting.preview(sys.argv[sys.argv.index("--meeting-preview") + 1])
     if "--test" in sys.argv:
         return test_file(sys.argv[sys.argv.index("--test") + 1])
     if "--rewrite" in sys.argv:
@@ -2089,13 +2137,22 @@ def main():
     app.icon = start_tray(root, app, ui_q)
     keyboard.hook(app.on_key)
     keyboard.add_hotkey("alt+shift+z", app.paste_last, suppress=True)
+    keyboard.add_hotkey("alt+shift+m", lambda: ui_q.put("meeting"), suppress=True)
+    keyboard.add_hotkey("alt+shift+s", lambda: threading.Thread(target=app.meeting.take_now, daemon=True).start()
+                        if app.meeting else None, suppress=False)
 
     def poll():
         while not ui_q.empty():
             op = ui_q.get()
             if op == "settings":
                 open_settings(root, app)
+            elif op == "meeting":
+                app.toggle_meeting()
+                app.icon.update_menu()
             elif op == "quit":
+                if app.meeting:
+                    app.meeting.end()
+                    app.meeting.save()
                 app.icon.stop()
                 root.quit()
                 return

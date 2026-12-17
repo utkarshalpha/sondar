@@ -427,8 +427,17 @@ class Meeting:
         self.tasks = []
         self.pa = None
         self.save()
-        self.overlay = Overlay(app.root, self)
-        self.open_audio()
+        self.open_audio()                       # first: if the mic fails, no overlay is left pretending to record
+        try:
+            self.overlay = Overlay(app.root, self)
+        except Exception:
+            for st in self.streams:             # don't leave the mic on with nobody listening
+                try:
+                    st.stop() if isinstance(st, S.sd.RawInputStream) else st.stop_stream()
+                    st.close()
+                except Exception:
+                    pass
+            raise
         settings = S.load_settings()
         lang = "multi" if S.mixed(settings) else settings.get("language", "en")
         self.tasks = [asyncio.run_coroutine_threadsafe(self.listen("me", S.RATE, lang), self.loop)]
@@ -846,6 +855,8 @@ def finish_saved(folder, opened=False, overlay=None):
     write_json(path, data)
     with open(os.path.join(folder, "notes.md"), "w", encoding="utf-8") as f:
         f.write(notes_md(data))
+    data["finished"] = True             # notes made (or tried) and notes.md written
+    write_json(path, data)
     if overlay:
         overlay.notes = data.get("notes")
     web = None
@@ -877,7 +888,11 @@ def finish_leftovers():
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            if not data.get("ended_at") or (not data.get("synced") and S.ACCOUNT.signed_in()
+            # "finished", not "ended_at": quitting mid-meeting writes ended_at at once, then exits before
+            # the notes are made, and such a meeting was never finished
+            unfinished = not data.get("finished") and (
+                not data.get("ended_at") or (data.get("transcript") and not data.get("notes")))
+            if unfinished or (not data.get("synced") and S.ACCOUNT.signed_in()
                                             and prefs()["save_meetings"] and data.get("transcript")):
                 finish_saved(os.path.join(root, name))
         except Exception as e:

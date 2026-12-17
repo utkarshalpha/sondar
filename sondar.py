@@ -56,6 +56,14 @@ import pyperclip
 import sounddevice as sd
 from PIL import Image, ImageChops, ImageDraw, ImageFont
 from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+from websockets.protocol import State
+import ssl
+
+SSL = ssl.create_default_context()     # made once (~40 ms each time otherwise), shared by every connection
+# open_timeout: a slow network gets 15 s (words are queued meanwhile). ping_timeout: a PC short of memory can
+# answer the heartbeat late; 20 s (the default) ended dictations with "keepalive ping timeout".
+WS_OPTS = {"max_size": None, "open_timeout": 15, "ping_interval": 20, "ping_timeout": 60, "ssl": SSL}
 
 import meeting
 
@@ -67,6 +75,7 @@ USAGE_FILE = os.path.join(HOME, "usage.json")
 LOG_FILE = os.path.join(HOME, "log.txt")
 HISTORY_FILE = os.path.join(HOME, "recent dictations.txt")   # newest first; the tray's "Recent dictations"
 LIVE_FILE = os.path.join(HOME, "dictating-now.txt")          # what is being heard, so a crash or restart loses nothing
+MUTE_FILE = os.path.join(HOME, "muted-by-sondar")             # speakers muted for a dictation that hasn't ended yet
 HISTORY_KEEP = 200
 OPEN_SETTINGS_FLAG = os.path.join(HOME, "open-settings")
 STARTUP_LNK = os.path.join(os.environ["APPDATA"], r"Microsoft\Windows\Start Menu\Programs\Startup\Sondar.lnk")
@@ -87,7 +96,8 @@ DEFAULTS = {
     "speak": "en",                         # "en", or "mixed" for Hindi + English (always written in English)
     "my_voice_only": True,                 # leave out other people talking nearby (quieter, different speaker)
 }
-SPEAK = {"en": "English", "mixed": "Hindi + English (mixed)"}
+SPEAK = {"en": "English", "hinglish": "Indian English + Hinglish (written as you speak)",
+         "mixed": "Hindi + English (always written in English)"}
 MIXED_COLOR = (80, 210, 140, 255)
 MIXED_NOTE = """
 They speak Hindi, English or a mix of both. The transcript may show Hindi in Devanagari or in Roman letters, and English words in either. Always write the result in natural, fluent English: translate the Hindi, keep English words, names, numbers and technical terms as they are, and keep the meaning, tone and every detail. Casual fillers like "yaar", "bhai", "arre", "accha", "matlab" and "na" are not words to translate; drop them. Never leave Devanagari or Hindi words in the result.
@@ -102,6 +112,8 @@ def split_heard(text):
     """(text for Groq, plain fallback text). The fallback is the first engine's version, pasted if Groq fails."""
     versions = HEARD.findall(text)
     return (text, versions[0]) if versions else (text, text)
+HINGLISH_NOTE = """
+The person speaks Indian English and Hinglish (Hindi and English mixed). Hindi words in the transcript may be in Devanagari: write them in Roman letters the way Indians type Hinglish in chat (for example "kya", "nahi", "theek hai", "kal milte hain"). Do not translate anything: keep every Hindi word Hindi and every English word English, in the same order. Never leave Devanagari in the result."""
 CLEANUP_PROMPT = (
     "You clean up dictated text before it is pasted. Remove filler words (um, uh, like, you know), "
     "false starts and repeats. When the speaker corrects themselves (\"no wait\", \"actually\", \"I mean\"), "
@@ -319,7 +331,9 @@ def friendly(err, engine="speechmatics"):
 
 # ---------------------------------------------------------------- Sondar account (sign in, no API keys)
 
-SERVER = os.environ.get("SONDAR_SERVER", "http://localhost:3000").rstrip("/")
+SERVER = os.environ.get("SONDAR_SERVER", "https://sondar-cloud.sondar-cloud.workers.dev").rstrip("/")
+if not (SERVER.startswith("https://") or re.match(r"http://(localhost|127\.0\.0\.1)(:\d+)?$", SERVER)):
+    SERVER = "https://sondar-cloud.sondar-cloud.workers.dev"     # sign-in and words never go over plain http
 CLOUD = "@cloud"                     # in keys["groq"]: Groq calls go through Sondar's server
 CRED_TARGET = "Sondar/session"       # the refresh token's name in Windows Credential Manager
 
@@ -636,8 +650,7 @@ async def transcribe(key, settings, audio_chunks, on_partial, on_ready=lambda: N
                         "start": r.get("start_time", 0), "end": r.get("end_time", 0),
                         "glue": r.get("type") == "punctuation" and r.get("attaches_to", "previous") == "previous"})
         return out
-    async with connect(URL, additional_headers={"Authorization": f"Bearer {key}"},
-                       max_size=None, open_timeout=8) as ws:
+    async with connect(URL, additional_headers={"Authorization": f"Bearer {key}"}, **WS_OPTS) as ws:
         await ws.send(json.dumps({
             "message": "StartRecognition",
             "audio_format": {"type": "raw", "encoding": "pcm_s16le", "sample_rate": RATE},
@@ -693,24 +706,93 @@ async def transcribe(key, settings, audio_chunks, on_partial, on_ready=lambda: N
     return tidy(" ".join(finals))
 
 
-async def transcribe_deepgram(key, settings, audio_chunks, on_partial, on_ready=lambda: None):
-    """Same contract as transcribe(), on Deepgram Nova-3."""
-    params = urllib.parse.urlencode({
+def deepgram_url(key, settings):
+    """The listen address for these settings. language "multi": Indian English and Hinglish, switching
+    between Hindi and English mid-sentence."""
+    return "wss://api.deepgram.com/v1/listen?" + urllib.parse.urlencode({
         # signed in: the model picked on Sondar's owner console; own key: Nova-3
         "model": ((ACCOUNT.me or {}).get("models") or {}).get("deepgram", "nova-3") if key.startswith("eyJ") else "nova-3",
         "language": settings["language"], "encoding": "linear16", "sample_rate": RATE,
         "channels": 1, "smart_format": "true", "punctuate": "true", "interim_results": "true", "endpointing": 400,
         **({"diarize": "true"} if settings.get("my_voice_only", True) else {}),
     })
+
+
+def deepgram_auth(key):
+    return {"Authorization": f"Bearer {key}" if key.startswith("eyJ") else f"Token {key}"}   # "eyJ...": from Sondar
+
+
+class WarmDeepgram:
+    """One Deepgram connection opened ahead of time, so a dictation starts streaming at once instead of
+    spending ~1.2 s connecting. Kept open with KeepAlive while you are not dictating. Free: Deepgram bills
+    the audio sent, not the time a connection is open (checked: 42 s open with 2 s of audio billed 2.0 s).
+    Only with your own Deepgram key; signed-in keys are made per dictation."""
+
+    def __init__(self):
+        self.ws, self.url, self.opened, self.alive_at = None, None, 0.0, 0.0
+
+    async def _drop(self):
+        ws, self.ws, self.url = self.ws, None, None
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+
+    async def keep(self, app):
+        last = time.time()
+        while True:
+            await asyncio.sleep(4)
+            now = time.time()
+            woke = now - last > 15                     # the PC slept: that connection is gone
+            last = now
+            try:
+                s = load_settings()
+                key = load_keys().get("deepgram", "")
+                wanted = (app.state == "idle" and key and not ACCOUNT.signed_in() and not mixed(s)
+                          and listen_plan(s, {"deepgram": key})[0] == "deepgram")
+                if not wanted:
+                    await self._drop()
+                    continue
+                url = deepgram_url(key, {**s, "language": listen_plan(s, {"deepgram": key})[1]})
+                if self.ws is None or woke or self.url != url or now - self.opened > 240 \
+                        or self.ws.state is not State.OPEN:
+                    await self._drop()
+                    self.ws = await connect(url, additional_headers=deepgram_auth(key), **WS_OPTS)
+                    self.url, self.opened = url, now
+                else:
+                    await self.ws.send(json.dumps({"type": "KeepAlive"}))
+                    # KeepAlive gets no reply, so it can't show the line is alive; a ping must come back
+                    await asyncio.wait_for(await self.ws.ping(), 3)
+                self.alive_at = time.time()
+            except Exception as e:
+                log(f"ready connection: {e!r}")
+                await self._drop()
+                await asyncio.sleep(20)
+
+    def take(self, url):
+        """The open connection, if it is for this address and answered within the last few seconds."""
+        if self.ws is not None and self.url == url and time.time() - self.alive_at < 7 \
+                and self.ws.state is State.OPEN:
+            ws, self.ws, self.url = self.ws, None, None
+            return ws
+        return None
+
+
+WARM = WarmDeepgram()
+
+
+async def transcribe_deepgram(key, settings, audio_chunks, on_partial, on_ready=lambda: None):
+    """Same contract as transcribe(), on Deepgram Nova-3."""
+    url = deepgram_url(key, settings)
     gate = settings.get("_gate") or VoiceGate(settings.get("my_voice_only", True))
     finals, words = [], []
 
     def dg_words(alt):
         return [{"text": w.get("punctuated_word") or w.get("word", ""), "speaker": w.get("speaker"),
                  "start": w.get("start", 0), "end": w.get("end", 0), "glue": False} for w in alt.get("words", [])]
-    async with connect(f"wss://api.deepgram.com/v1/listen?{params}",
-                       additional_headers={"Authorization": f"Bearer {key}" if key.startswith("eyJ") else f"Token {key}"},
-                       max_size=None, open_timeout=8) as ws:          # "eyJ...": a short-lived key from Sondar
+    ready = WARM.take(url)
+    async with (ready or connect(url, additional_headers=deepgram_auth(key), **WS_OPTS)) as ws:
         on_ready()
 
         async def send():
@@ -758,6 +840,8 @@ def mixed(settings):
 
 def listen_plan(settings, keys):
     """(engine, language) for this dictation. Hindi + English: the engine whose live words the pill shows."""
+    if settings.get("speak") == "hinglish":       # Deepgram's "multi": follows Hindi <-> English mid-sentence
+        return "deepgram", "multi"
     if not mixed(settings):
         return settings["engine"], settings["language"]
     return ("deepgram" if keys.get("deepgram") else "speechmatics"), "hi"
@@ -907,14 +991,17 @@ def cleanup(text, keys, settings):
     """Optional AI polish with Groq. Falls back to the plain transcript on any problem."""
     send, text = split_heard(spoken_breaks(text))
     hindi = mixed(settings)
-    if not (keys.get("groq") and (len(text.split()) > 2 or (hindi and DEVANAGARI.search(text)))):
+    hinglish = settings.get("speak") == "hinglish" and bool(DEVANAGARI.search(text))
+    if not (keys.get("groq") and (len(text.split()) > 2 or ((hindi or hinglish) and DEVANAGARI.search(text)))):
         return text
     prompt = CLEANUP_PROMPT + " Keep existing line breaks. Keep names and brand spellings exactly as given."
     if hindi:
         prompt = prompt.replace(" and language;", ";") + MIXED_NOTE + (SEVERAL_HEARD if send != text else "")
+    elif hinglish:
+        prompt += HINGLISH_NOTE
     try:
         out = groq(prompt, send, keys, settings, effort="medium" if hindi else "low")
-        if out and len(out) < len(text) * (2.5 if hindi else 1.5) + 20:     # it cleaned, it did not answer
+        if out and len(out) < len(text) * (2.5 if hindi or hinglish else 1.5) + 20:     # it cleaned, it did not answer
             return out
         log(f"cleanup rejected: {out[:200]!r}")
     except Exception as e:
@@ -1085,16 +1172,110 @@ def fit_to_cursor(text, before, keep_case=False):
     return " " + text
 
 
+MOD_VKS = {"ctrl": (0x11,), "win": (0x5B, 0x5C), "shift": (0x10,), "alt": (0x12,)}
+
+
+def key_down(mod):
+    """Is this modifier physically held right now? Asks Windows, not our hook, which can miss a key-up
+    (Win+L, an admin window, a busy PC) and then believe a key is held for ever."""
+    return any(user32.GetAsyncKeyState(vk) & 0x8000 for vk in MOD_VKS[mod])
+
+
 def modifiers_down():
-    return any(keyboard.is_pressed(k) for k in ("ctrl", "left windows", "right windows", "alt", "shift"))
+    return any(key_down(m) for m in MOD_VKS)
+
+
+def wait_for_modifiers(limit=2.0):
+    """Wait until Ctrl/Win/Alt/Shift are let go (a paste with them held would be a different shortcut), but
+    never longer than `limit` seconds."""
+    end = time.time() + limit
+    while modifiers_down() and time.time() < end:
+        time.sleep(0.02)
+    return not modifiers_down()
+
+
+def _clip_api():
+    k, u = ctypes.WinDLL("kernel32"), ctypes.WinDLL("user32")
+    k.GlobalLock.restype = ctypes.c_void_p
+    k.GlobalLock.argtypes = k.GlobalUnlock.argtypes = k.GlobalSize.argtypes = (ctypes.c_void_p,)
+    k.GlobalSize.restype = ctypes.c_size_t
+    k.GlobalAlloc.restype = ctypes.c_void_p
+    k.GlobalAlloc.argtypes = (wt.UINT, ctypes.c_size_t)
+    u.GetClipboardData.restype = ctypes.c_void_p
+    u.SetClipboardData.restype = ctypes.c_void_p
+    u.SetClipboardData.argtypes = (wt.UINT, ctypes.c_void_p)
+    u.OpenClipboard.argtypes = (ctypes.c_void_p,)
+    return k, u
+
+
+# Only the common formats are saved: text, an image, files, HTML, rich text. Asking an app for every format
+# makes it render each one (slow for big Excel copies) and a hung app could block the paste.
+_CLIP_KEEP = {1, 7, 8, 13, 15, 16, 17}       # text, OEM text, DIB, Unicode text, files, locale, DIBV5
+_CLIP_NAMES = ("HTML Format", "Rich Text Format", "PNG")
+
+
+def clipboard_save():
+    """Everything on the clipboard (text, images, files...), as [(format, bytes)], or None."""
+    k, u = _clip_api()
+    for _ in range(10):
+        if u.OpenClipboard(None):
+            break
+        time.sleep(0.03)
+    else:
+        return None
+    try:
+        keep = _CLIP_KEEP | {u.RegisterClipboardFormatW(n) for n in _CLIP_NAMES}
+        out, fmt, total = [], 0, 0
+        while fmt := u.EnumClipboardFormats(fmt):
+            if fmt not in keep:
+                continue
+            h = u.GetClipboardData(fmt)
+            p = k.GlobalLock(h) if h else None
+            if not p:
+                continue
+            try:
+                size = k.GlobalSize(h)
+                total += size
+                if total > 32 << 20:            # over 32 MB (a huge spreadsheet copy): don't stall, don't restore
+                    return None
+                out.append((fmt, ctypes.string_at(p, size)))
+            finally:
+                k.GlobalUnlock(h)
+        return out
+    finally:
+        u.CloseClipboard()
+
+
+def clipboard_restore(saved):
+    if not saved:
+        return
+    k, u = _clip_api()
+    for _ in range(10):
+        if u.OpenClipboard(None):
+            break
+        time.sleep(0.03)
+    else:
+        return
+    try:
+        u.EmptyClipboard()
+        for fmt, data in saved:
+            h = k.GlobalAlloc(0x0002, len(data))          # GMEM_MOVEABLE; the clipboard owns it after this
+            p = k.GlobalLock(h) if h else None
+            if not p:
+                continue
+            ctypes.memmove(p, data, len(data))
+            k.GlobalUnlock(h)
+            u.SetClipboardData(fmt, h)
+    finally:
+        u.CloseClipboard()
 
 
 def paste(text):
-    """Ctrl+V the text. Returns what the clipboard held before, for the caller to put back once it landed."""
-    while modifiers_down():
-        time.sleep(0.02)
+    """Ctrl+V the text. Returns what the clipboard held before (text, an image, files...), for the caller to
+    put back once it landed."""
+    wait_for_modifiers()
     try:
-        old = pyperclip.paste()
+        old = clipboard_save()
     except Exception:
         old = None
     pyperclip.copy(text)
@@ -1108,6 +1289,8 @@ def paste(text):
 
 def make_sounds():
     """tap.wav: one soft, deep, haptic-like thud for both start and stop. error.wav: two low notes."""
+    if all(os.path.exists(os.path.join(HOME, f"{n}.wav")) for n in ("tap", "error", "lost", "open", "close")):
+        return                                     # made once already: don't load numpy at all
     import numpy as np
     sr = 44100
 
@@ -1164,6 +1347,8 @@ class SpeakerMute:
         try:
             ep = self._ep()
             self.was = ep.GetMute()
+            if not self.was:
+                open(MUTE_FILE, "w").close()       # if Sondar dies mid-dictation, the next start unmutes
             ep.SetMute(1, None)
         except Exception as e:
             log(f"mute failed: {e!r}")
@@ -1173,9 +1358,18 @@ class SpeakerMute:
             return
         try:
             self._ep().SetMute(self.was, None)
+            if os.path.exists(MUTE_FILE):
+                os.remove(MUTE_FILE)
         except Exception as e:
             log(f"unmute failed: {e!r}")
         self.was = None
+
+    def recover(self):
+        """At start: a dictation that ended in a crash or restart left the speakers muted by us. Unmute."""
+        if os.path.exists(MUTE_FILE):
+            self.was = 0
+            self.off()
+            log("unmuted the speakers left muted by an unfinished dictation")
 
 
 # ---------------------------------------------------------------- the pill (per-pixel alpha window)
@@ -1240,6 +1434,9 @@ class Pill:
         self.card = None           # dict(text, until, copied_at)
         self.buttons = {}
         self.anim_t0 = time.time()
+        self.blank_shown = False   # the empty (idle) frame is on screen: no need to draw it again
+        self.blank_retry = 0.0
+        self.is_clickable = False
         self.top = tk.Toplevel(root)
         self.top.overrideredirect(True)
         self.x = self.y = 0
@@ -1304,9 +1501,9 @@ class Pill:
                 elif name == "close":
                     self.card = None
                 elif name == "cancel":
-                    self.app.cancel(None)
+                    self.app.cancel(None, why="pill cancel button")
                 elif name == "stop":
-                    self.app.finish()
+                    self.app.finish("pill stop button")
                 return
 
     def tick(self):
@@ -1317,7 +1514,7 @@ class Pill:
         except Exception:
             log("pill frame failed: " + traceback.format_exc())
         busy = self.state != "idle" or self.toast or self.card
-        self.root.after(33 if busy else 250, self.tick)
+        self.root.after(33 if busy else 60, self.tick)        # idle ticks are nearly free: the pill reacts at once
 
     def _tick(self):
         self.last_frame = time.time()
@@ -1370,8 +1567,18 @@ class Pill:
                 self.card["until"] = max(self.card["until"], now + 1)     # hover holds the card open
             elif now > self.card["until"]:
                 self.card = None
-        self.clickable(bool(self.card))
-        self.render()
+        if bool(self.card) != self.is_clickable:
+            self.is_clickable = bool(self.card)
+            self.clickable(self.is_clickable)
+        if self.state == "idle" and not self.toast and not self.card:
+            if self.blank_shown or time.time() < self.blank_retry:
+                return                  # nothing on screen and nothing changed: don't draw an empty frame again
+            self.blank_shown = self.render()
+            if not self.blank_shown:
+                self.blank_retry = time.time() + 0.25     # no screen to draw on (locked): try again a bit later
+        else:
+            self.blank_shown = False
+            self.render()
 
     def hovering(self):
         p = wt.POINT()
@@ -1393,7 +1600,8 @@ class Pill:
     def render(self):
         k = self.scale * self.SS
         u = lambda v: v * k
-        img = Image.new("RGBA", (int(u(self.W)), int(u(self.H))), (0, 0, 0, 0))
+        # exactly SS times the window: shrinking is then a fast box-average (reduce), not a LANCZOS resize
+        img = Image.new("RGBA", (self.px(self.W) * self.SS, self.px(self.H) * self.SS), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         self.buttons = {}
         cx, base = self.W / 2, self.H - 46          # pill bottom, logical px: a little above the taskbar
@@ -1436,14 +1644,28 @@ class Pill:
         if self.card:
             self.draw_card(d, u, rrect, button, cx, top_of_pill, now)
         elif self.toast:
-            text, kind = self.toast[0], self.toast[1]
-            f = self.fonts["s"]
-            tw = d.textlength(text, font=f) / u(1)
-            w = min(self.W - 20, tw + 24)
-            border = (238, 106, 106, 255) if kind == "error" else (52, 52, 58, 255)
-            rrect(cx - w / 2, top_of_pill - 24, cx + w / 2, top_of_pill, 12, (0, 0, 0, 240), border, 1)
-            d.text((u(cx), u(top_of_pill - 12)), text, font=f, fill=(240, 240, 244, 255), anchor="mm")
-        self.blit(img)
+            self.draw_toast(d, u, rrect, cx, top_of_pill)
+        return self.blit(img)
+
+    def draw_toast(self, d, u, rrect, cx, bottom):
+        """A short notice: dark card, a small round icon (red ! for a problem, blue i for news), the message in
+        white on up to two lines. No coloured outline: the icon alone says what kind it is."""
+        text, kind = self.toast[0], self.toast[1]
+        f, fi = self.fonts["s"], self.fonts["l"]
+        lines = self.wrap(d, text, f, u(330))[:2]
+        tw = max(d.textlength(t, font=f) for t in lines) / u(1)
+        pad, icon, lh = 11, 16, 17
+        w = pad + icon + 9 + tw + pad + 2
+        h = 2 * 8 + len(lines) * lh
+        x0, y0 = cx - w / 2, bottom - h
+        rrect(x0, y0, x0 + w, bottom, 11, (24, 24, 27, 246), (255, 255, 255, 30), 1)
+        ix, iy = x0 + pad + icon / 2, y0 + h / 2
+        color = (239, 68, 68, 255) if kind == "error" else (96, 165, 250, 255)
+        d.ellipse([u(ix - icon / 2), u(iy - icon / 2), u(ix + icon / 2), u(iy + icon / 2)], fill=color)
+        d.text((u(ix), u(iy + 0.5)), "!" if kind == "error" else "i", font=fi, fill=(255, 255, 255, 255), anchor="mm")
+        tx = x0 + pad + icon + 9
+        for i, line in enumerate(lines):
+            d.text((u(tx), u(y0 + 8 + lh * i + lh / 2)), line, font=f, fill=(244, 244, 246, 255), anchor="lm")
 
     def draw_transcript(self, d, u, rrect, cx, bottom):
         """Your words, small, on one line above the pill: confirmed words white, the rest grey. With
@@ -1526,7 +1748,7 @@ class Pill:
         button("copy", x1 - pad - bw, by, x1 - pad, by + 26)
 
     def blit(self, img):
-        img = img.resize((self.px(self.W), self.px(self.H)), Image.LANCZOS)
+        img = img.reduce(self.SS)
         r, g, b, a = img.split()
         r, g, b = (ImageChops.multiply(ch, a) for ch in (r, g, b))       # premultiplied alpha
         data = Image.merge("RGBA", (r, g, b, a)).tobytes("raw", "BGRA")
@@ -1543,7 +1765,7 @@ class Pill:
                 gdi32.DeleteDC(mem)
             if screen:
                 user32.ReleaseDC(None, screen)
-            return
+            return False
         ctypes.memmove(bits, data, len(data))
         old = gdi32.SelectObject(mem, hbmp)
         blend = BLENDFUNCTION(0, 0, 255, 1)
@@ -1553,6 +1775,7 @@ class Pill:
         gdi32.DeleteObject(hbmp)
         gdi32.DeleteDC(mem)
         user32.ReleaseDC(None, screen)
+        return True
 
 
 # ---------------------------------------------------------------- dictation sessions + keys
@@ -1567,6 +1790,7 @@ class App:
         self.lock = threading.RLock()
         self.state = "idle"        # idle | hold | tapwait | free | busy
         self.held = set()
+        self.held_t = {}           # when each held key went down
         self.press_t = 0.0
         self.lock_t = 0.0
         self.task = None
@@ -1613,22 +1837,31 @@ class App:
         mod = ("ctrl" if "ctrl" in name else "win" if "windows" in name else "shift" if "shift" in name
                else "alt" if "alt" in name else None)
         with self.lock:
+            # A key-up the hook never heard (Win+L, an admin window, a busy PC) leaves a key "held" here for
+            # ever; then a later Ctrl alone looked like Ctrl+Win and stopped the dictation halfway. Ask Windows
+            # whether the other keys are really down. Only for keys held over a second, so a fast Ctrl+Win
+            # handled a moment late still counts.
+            now = time.time()
+            for m in list(self.held):
+                if m != mod and now - self.held_t.get(m, now) > 1.0 and not key_down(m):
+                    self.held.discard(m)
             combo = {"ctrl", "win"} <= self.held
             if e.event_type == "down":
                 if mod:
                     if mod in self.held:                    # a held key repeats: nothing new happened
                         return
                     self.held.add(mod)
+                    self.held_t[mod] = now
                     if not combo and {"ctrl", "win"} <= self.held:
                         self.combo_down()
                     elif combo and mod == "shift":
                         self.shift_added()
                     elif combo and mod == "alt" and self.state == "free" and time.time() - self.press_t < 0.4:
-                        self.cancel(None)                   # Ctrl+Shift+Alt+Win is the Office key, not us
+                        self.cancel(None, why="Office key")  # Ctrl+Shift+Alt+Win is the Office key, not us
                 elif self.state == "free" and combo and time.time() - self.press_t < 0.3:
-                    self.cancel(None)                       # Ctrl+Win+<key> is someone else's shortcut
+                    self.cancel(None, why=f"Ctrl+Win+{name}")  # Ctrl+Win+<key> is someone else's shortcut
                 elif name == "esc" and self.state == "free":
-                    self.cancel(None)
+                    self.cancel(None, why="Esc")
             elif mod:
                 self.held.discard(mod)
 
@@ -1715,23 +1948,54 @@ class App:
         self.pill.listen(mode)
         self.task = asyncio.run_coroutine_threadsafe(self.run(self.chunks, keys), self.loop)
 
-    def finish(self):
+    def finish(self, why="Ctrl+Win"):
         with self.lock:
             if self.state not in ("hold", "free", "tapwait"):
                 return
+            log(f"dictation stopped: {why} after {time.time() - self.press_t:.1f}s (keys held: {sorted(self.held)})")
             self.state = "busy"
             self.loop.call_soon_threadsafe(self.chunks.put_nowait, None)
 
-    def cancel(self, message, quiet=False):
+    def cancel(self, message, quiet=False, why=""):
         with self.lock:
             if self.state not in ("hold", "free", "tapwait"):
                 return
+            log(f"dictation cancelled: {why or message} after {time.time() - self.press_t:.1f}s")
             self.state, self.cancelled = "busy", True
             self.loop.call_soon_threadsafe(self.chunks.put_nowait, None)
         if message:
             self.pill.message(message, "info", 3 if quiet else 1.5)
 
     async def run(self, chunks, keys):
+        """One dictation. Whatever goes wrong inside, Sondar ends up idle again (it used to stay "busy" for good
+        and ignore Ctrl+Win), the speakers are unmuted, and the words heard are kept."""
+        try:
+            await self._run(chunks, keys)
+        except Exception:
+            log("dictation failed: " + traceback.format_exc())
+            try:
+                heard = open(LIVE_FILE, encoding="utf-8").read().strip() if os.path.exists(LIVE_FILE) else ""
+            except Exception:
+                heard = ""
+            play("lost")
+            self.pill.idle()
+            if heard:
+                remember(heard, "stopped by an error: kept")
+                try:
+                    pyperclip.copy(heard)
+                except Exception:
+                    pass
+                self.pill.message("Something went wrong. Your words are on the clipboard: Ctrl+V", "error", 6)
+            else:
+                self.pill.message("Something went wrong. Try again.", "error", 4)
+        finally:
+            with self.lock:
+                if self.chunks is chunks:           # a new dictation may already have started: leave it alone
+                    self.mute.off()
+                    keep_live("")
+                    self.state = "idle"
+
+    async def _run(self, chunks, keys):
         settings = load_settings()
         gate = VoiceGate(settings.get("my_voice_only", True))
         settings["_gate"] = gate
@@ -1766,7 +2030,7 @@ class App:
                     warned = True
                     self.pill.message("No sound from the mic.", "error", 4)
                 if time.time() - started > MAX_SECONDS:
-                    self.finish()
+                    self.finish("20-minute limit")
 
         text, error = "", None
         # after the start click has played; never during meeting notes, which listen to the speakers
@@ -1777,7 +2041,7 @@ class App:
                                    device=mic_index(settings["mic"]), callback=on_audio):
                 # Audio is queued from the first moment, so words said while connecting are kept.
                 if keys.get("groq") == CLOUD:
-                    wanted = ["deepgram", "speechmatics"] if mixed(settings) else [settings["engine"]]
+                    wanted = ["deepgram", "speechmatics"] if mixed(settings) else [listen_plan(settings, keys)[0]]
                     keys.update(await asyncio.to_thread(ACCOUNT.speech_keys, wanted, keys.get("dictation")))
                     engine, language = listen_plan(settings, keys)
                     if not keys.get(engine):
@@ -1785,8 +2049,36 @@ class App:
                 if mixed(settings):
                     text = await transcribe_mixed(keys, settings, chunks, on_words, self.pill.set_live)
                 else:
-                    text = await transcribe_with(engine)(keys[engine], {**settings, "language": language}, chunks,
-                                                         on_words, self.pill.set_live)
+                    # If the connection drops while you are still talking, connect again and carry on: the mic
+                    # keeps queueing audio meanwhile. Up to 3 times; then what was heard is pasted.
+                    before, tries, linked = "", 0, {"ever": False}
+
+                    def ready():
+                        linked["ever"] = True
+                        self.pill.set_live()
+                    while True:
+                        def joined(final, partial, b=before):
+                            on_words(tidy(f"{b} {final}"), partial)
+                        try:
+                            text = await transcribe_with(engine)(keys[engine], {**settings, "language": language},
+                                                                 chunks, joined, ready)
+                            text = tidy(f"{before} {text}")
+                            break
+                        except (ConnectionClosed, TimeoutError, OSError) as e:
+                            quota = "quota" in str(e).lower() or "4005" in str(e)
+                            # never connected yet: one more try only (it already waited up to 15 s)
+                            if quota or self.cancelled or self.state not in ("free", "busy")                                     or tries >= (3 if linked["ever"] else 1):
+                                raise
+                            if self.state == "busy":
+                                chunks.put_nowait(None)    # the dead sender may have taken the end marker
+                            tries += 1
+                            before = tidy((words["final"] + " " + words["partial"]).strip())
+                            log(f"connection dropped mid-dictation ({e!r}): reconnecting, try {tries}")
+                            self.pill.message("Connection dropped. Reconnecting...", "info", 2)
+                            settings["_gate"] = gate = VoiceGate(settings.get("my_voice_only", True))
+                            if keys.get("groq") == CLOUD:      # the server's keys last under a minute
+                                keys.update(await asyncio.to_thread(ACCOUNT.speech_keys, [engine], keys.get("dictation")))
+                            await asyncio.sleep(0.5)
         except Exception as e:
             error = e
         live["on"] = False
@@ -1852,15 +2144,16 @@ class App:
 
     def deliver(self, text, keep_case=False):
         """Paste into the focused box, then check it really landed. If not, the card shows the text."""
-        while modifiers_down():
-            time.sleep(0.02)
+        keys_free = wait_for_modifiers()
         editable, before, snap = focus_info()
-        if editable:
+        if not keys_free:
+            log("keys still held: showed card instead of pasting")
+        elif editable:
             old = paste(fit_to_cursor(text, before, keep_case))
             after = focused_snapshot() if snap is not None else None
             if snap is None or after is None or after != snap:
-                if old is not None:
-                    pyperclip.copy(old)                     # landed: give the clipboard back
+                if old:
+                    clipboard_restore(old)                  # landed: give the clipboard back (image, files, text)
                 self.pill.pasted(len(text.split()))
                 log(f"pasted {len(text)} chars")
                 return
@@ -1899,6 +2192,7 @@ def keep_live(text):
 
 def recover_unfinished(app):
     """At start-up: words from a dictation that a crash, restart or power cut stopped are put in the history."""
+    app.mute.recover()
     try:
         text = open(LIVE_FILE, encoding="utf-8").read().strip() if os.path.exists(LIVE_FILE) else ""
         if os.path.exists(LIVE_FILE):
@@ -2027,7 +2321,8 @@ def watchdog(app, check=3.0, frozen_after=10.0, hook_every=30.0):
         if not screen_unlocked():
             app.held.clear()      # Win+L: the key-ups happen on the lock screen, where our hook can't hear them
         frozen = now - app.pill.last_frame
-        if frozen > frozen_after and (app.state == "idle" or frozen > 60):
+        # never while meeting notes run: a restart would silently end the recording
+        if frozen > frozen_after and (app.state == "idle" or frozen > 60) and (not app.meeting or frozen > 120):
             log(f"pill frozen for {frozen:.0f}s: restarting Sondar")
             relaunch()
         if app.state == "idle" and now - last_hook > hook_every and not app.meeting:
@@ -2049,7 +2344,9 @@ def watchdog(app, check=3.0, frozen_after=10.0, hook_every=30.0):
             # most of the time when the test fails, so the words being spoken matter more than the test).
             # At most once every 30 minutes: a restart doesn't cure a PC short of memory, and repeated
             # restarts are what broke dictations before.
-            if misses >= 3 and app.state == "idle" and not app.held and time.time() - app.press_t > 10:
+            # "held" is not trusted here: a dead hook misses key-ups. Windows knows what is really held.
+            if misses >= 3 and app.state == "idle" and not modifiers_down() and time.time() - app.press_t > 10:
+                app.held.clear()
                 misses = 0
                 if restarted_recently(30 * 60):
                     log("keyboard hook lost, but Sondar restarted less than 30 minutes ago: not restarting again")
@@ -2118,14 +2415,18 @@ def shortcut(path, args=""):
     else:
         target = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
         arguments, icon = f'"{os.path.abspath(__file__)}" {args}'.strip(), ICON_FILE
-    ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{path}');"
-          f"$s.TargetPath='{target}';$s.Arguments='{arguments.replace(chr(39), chr(39) * 2)}';"
-          f"$s.WorkingDirectory='{os.path.dirname(target)}';$s.IconLocation='{icon}';$s.Save()")
+    q = lambda v: str(v).replace("'", "''")            # a name like O'Brien must not break (or inject into) the command
+    ps = (f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{q(path)}');"
+          f"$s.TargetPath='{q(target)}';$s.Arguments='{q(arguments)}';"
+          f"$s.WorkingDirectory='{q(os.path.dirname(target))}';$s.IconLocation='{q(icon)}';$s.Save()")
     subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=0x08000000, check=False)
 
 
 def make_icon():
-    return Image.open(os.path.join(ASSETS, "icon.png"))
+    """The tray picture: the 32 px drawing from icon.ico (drawn for small sizes), not the big one shrunk."""
+    ico = Image.open(ICON_FILE)
+    ico.size = (32, 32)
+    return ico.convert("RGBA")
 
 
 
@@ -2280,8 +2581,9 @@ def open_settings(root, app=None):
     gq = key_entry(body, keys.get("groq", ""), 52)
     gq.pack(anchor="w", fill="x")
 
-    field("Language you speak", "Hindi + English: speak Hindi, English or both. Always written in English "
-                                "(needs the Groq key; uses every speech key you have together).")
+    field("Language you speak", "Indian English + Hinglish: written as you say it, Hindi words in English "
+                                "letters (needs a Deepgram key).\nHindi + English: always translated into English "
+                                "(needs the Groq key).")
     v_speak = tk.StringVar(value=SPEAK.get(s.get("speak"), SPEAK["en"]))
     ttk.Combobox(body, textvariable=v_speak, values=list(SPEAK.values()), state="readonly", width=50,
                  font=F).pack(anchor="w", fill="x")
@@ -2508,6 +2810,7 @@ def main():
     root.after(1500, recover_unfinished, app)
     stay_responsive()
     threading.Thread(target=preload, daemon=True).start()
+    asyncio.run_coroutine_threadsafe(WARM.keep(app), app.loop)       # a Deepgram connection kept ready
     threading.Thread(target=watchdog, args=(app,), daemon=True).start()
     log("restarted after a freeze" if "--restart" in sys.argv else "started")
     root.mainloop()

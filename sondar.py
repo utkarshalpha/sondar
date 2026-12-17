@@ -1991,18 +1991,19 @@ def front_is_admin():
         return False
 
 
-def hook_alive(app, wait=1.5):
+def hook_alive(app, wait=5.0):
     """Send an invisible, unassigned key (VK 0xE8) and see whether our keyboard hook hears it. Windows silently
-    removes a hook that once answered too slowly (a busy or just-woken PC), and then Ctrl+Win does nothing."""
+    removes a hook that once answered too slowly (a busy or just-woken PC), and then Ctrl+Win does nothing.
+    Returns the seconds the answer took, or None. A PC short of memory can take seconds: slow is not dead."""
     before = app.hook_beat
+    t0 = time.time()
     user32.keybd_event(0xE8, 0, 0, 0)
     user32.keybd_event(0xE8, 0, 2, 0)
-    end = time.time() + wait
-    while time.time() < end:
+    while time.time() - t0 < wait:
         if app.hook_beat > before:
-            return True
+            return time.time() - t0
         time.sleep(0.05)
-    return False
+    return None
 
 
 def watchdog(app, check=3.0, frozen_after=10.0, hook_every=30.0):
@@ -2028,16 +2029,67 @@ def watchdog(app, check=3.0, frozen_after=10.0, hook_every=30.0):
             last_hook = now
             if front_is_admin():
                 continue          # Windows blocks our test key from reaching an admin window: the test would lie
-            if screen_unlocked() and not hook_alive(app) and not hook_alive(app) and screen_unlocked():
+            took = hook_alive(app) if screen_unlocked() else 0
+            if took is None:
+                took = hook_alive(app)
+            if took is None and screen_unlocked():
                 misses += 1
-                log(f"keyboard hook test failed ({misses} of 3)")
+                log(f"keyboard hook test failed ({misses} of 3, memory {memory_load()}% used)")
             else:
+                if took and took > 1.5:
+                    log(f"keyboard hook slow: {took:.1f}s (memory {memory_load()}% used)")
                 misses = 0
+            last_check = time.time()      # the test can take 10 s: don't mistake that for the PC sleeping
             # Only after 3 failed tests in a row, and never once a dictation has started (Ctrl+Win still works
-            # most of the time when the test fails, so the words being spoken matter more than the test)
+            # most of the time when the test fails, so the words being spoken matter more than the test).
+            # At most once every 30 minutes: a restart doesn't cure a PC short of memory, and repeated
+            # restarts are what broke dictations before.
             if misses >= 3 and app.state == "idle" and not app.held and time.time() - app.press_t > 10:
-                log("keyboard hook lost: restarting Sondar")
-                relaunch()
+                misses = 0
+                if restarted_recently(30 * 60):
+                    log("keyboard hook lost, but Sondar restarted less than 30 minutes ago: not restarting again")
+                else:
+                    log("keyboard hook lost: restarting Sondar")
+                    relaunch()
+
+
+def preload():
+    """Load, right away, the parts a dictation needs later. If Windows' temp cleanup removes Sondar's unpacked
+    files while it runs, a part loaded only on first use fails ("unknown encoding: idna", no psutil) and the
+    dictation is lost. Loaded once at start, they stay in memory."""
+    import encodings.idna  # noqa: F401  (web addresses: every server call)
+    for name in ("comtypes", "pycaw.pycaw", "psutil", "uiautomation", "pyaudiowpatch"):
+        try:
+            __import__(name)
+        except Exception as e:
+            log(f"preload {name}: {e!r}")
+
+
+def stay_responsive():
+    """On a PC short of memory, Windows moves an idle Sondar out of RAM; Ctrl+Win then wakes it too slowly,
+    and Windows drops the keyboard hook. A slightly higher priority and a small part kept in RAM prevent that."""
+    try:
+        k = ctypes.WinDLL("kernel32", use_last_error=True)      # own copy: typed for 64-bit handles
+        k.GetCurrentProcess.restype = wt.HANDLE
+        k.SetPriorityClass.argtypes = (wt.HANDLE, wt.DWORD)
+        k.SetProcessWorkingSetSizeEx.argtypes = (wt.HANDLE, ctypes.c_size_t, ctypes.c_size_t, wt.DWORD)
+        me = k.GetCurrentProcess()
+        if not k.SetPriorityClass(me, 0x00008000):                       # ABOVE_NORMAL
+            log(f"higher priority not allowed (error {ctypes.get_last_error()})")
+        if not k.SetProcessWorkingSetSizeEx(me, 64 << 20, 512 << 20, 0x1 | 0x8):   # hard 64 MB min, no max
+            log(f"keep-in-RAM not allowed (error {ctypes.get_last_error()})")
+    except Exception as e:
+        log(f"stay_responsive: {e!r}")
+
+
+def memory_load():
+    """Percent of RAM in use, for the log."""
+    class MS(ctypes.Structure):
+        _fields_ = [("len", wt.DWORD), ("load", wt.DWORD)] + [(n, ctypes.c_ulonglong) for n in
+                    ("total", "avail", "pagetotal", "pageavail", "virt", "virtavail", "ext")]
+    m = MS()
+    m.len = ctypes.sizeof(MS)
+    return m.load if kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else -1
 
 
 def wait_for_lock(name, seconds=15):
@@ -2449,6 +2501,8 @@ def main():
         root.after(200, open_settings, root, app)
     root.after(300, poll)
     root.after(1500, recover_unfinished, app)
+    stay_responsive()
+    threading.Thread(target=preload, daemon=True).start()
     threading.Thread(target=watchdog, args=(app,), daemon=True).start()
     log("restarted after a freeze" if "--restart" in sys.argv else "started")
     root.mainloop()

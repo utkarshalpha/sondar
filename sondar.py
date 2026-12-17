@@ -22,6 +22,11 @@ Files live in %USERPROFILE%\.sondar (keys.json, settings.json, usage.json, log.t
   python sondar.py --meeting-preview out.png
                                             draw the meeting overlay on a sample slide
 """
+import os
+# numpy only makes the click sounds; left alone, its maths library reserves memory for every CPU core
+# (about 170 MB). One thread: about 8 MB. Must be set before numpy is first imported.
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
 import array
 import asyncio
 import ctypes

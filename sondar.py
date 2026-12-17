@@ -113,7 +113,7 @@ def split_heard(text):
     versions = HEARD.findall(text)
     return (text, versions[0]) if versions else (text, text)
 HINGLISH_NOTE = """
-The person speaks Indian English and Hinglish (Hindi and English mixed). Hindi words in the transcript may be in Devanagari: write them in Roman letters the way Indians type Hinglish in chat (for example "kya", "nahi", "theek hai", "kal milte hain"). Do not translate anything: keep every Hindi word Hindi and every English word English, in the same order. Never leave Devanagari in the result."""
+The person speaks Indian English and Hinglish (Hindi and English mixed). The Hindi words are already written in English letters the way Indians type Hinglish in chat ("tum kya kar rahe ho", "kal milte hain"): keep them exactly like that, do not translate anything, and keep every Hindi word Hindi and every English word English, in the same order. Keep names exactly as spelled. Fix only English words that were spelled by sound (for example "let" meaning late, "mitting" meaning meeting), obvious number glitches (like "5 five:zero" -> "5"), capital letters and punctuation. Never use Devanagari or Urdu script."""
 CLEANUP_PROMPT = (
     "You clean up dictated text before it is pasted. Remove filler words (um, uh, like, you know), "
     "false starts and repeats. When the speaker corrects themselves (\"no wait\", \"actually\", \"I mean\"), "
@@ -840,14 +840,88 @@ def mixed(settings):
 
 def listen_plan(settings, keys):
     """(engine, language) for this dictation. Hindi + English: the engine whose live words the pill shows."""
-    if settings.get("speak") == "hinglish":       # Deepgram's "multi": follows Hindi <-> English mid-sentence
-        return "deepgram", "multi"
+    if settings.get("speak") == "hinglish":
+        # Deepgram Hindi: on the user's own Hinglish it heard nearly every word, English ones in English.
+        # "multi" mistook the Hindi for Urdu and garbled it. The Hindi script is then written in English letters.
+        return "deepgram", "hi"
     if not mixed(settings):
         return settings["engine"], settings["language"]
     return ("deepgram" if keys.get("deepgram") else "speechmatics"), "hi"
 
 
 DEVANAGARI = re.compile("[ऀ-ॿ]")
+INDIC = re.compile("[ऀ-ॿ؀-ۿ]")          # Hindi or Urdu script: not yet written in English letters
+
+# Hindi in English letters, the way people type Hinglish in chat ("tum kya kar rahe ho"). Instant and offline,
+# for the live words on the pill; the pasted text is then polished by Groq.
+_HI_CONS = {"क": "k", "ख": "kh", "ग": "g", "घ": "gh", "ङ": "n", "च": "ch", "छ": "chh", "ज": "j", "झ": "jh",
+            "ञ": "n", "ट": "t", "ठ": "th", "ड": "d", "ढ": "dh", "ण": "n", "त": "t", "थ": "th", "द": "d",
+            "ध": "dh", "न": "n", "प": "p", "फ": "ph", "ब": "b", "भ": "bh", "म": "m", "य": "y", "र": "r",
+            "ल": "l", "व": "v", "श": "sh", "ष": "sh", "स": "s", "ह": "h", "क़": "q", "ख़": "kh", "ग़": "g",
+            "ज़": "z", "ड़": "d", "ढ़": "dh", "फ़": "f", "य़": "y"}
+_HI_VOWELS = {"अ": "a", "आ": "aa", "इ": "i", "ई": "ee", "उ": "u", "ऊ": "u", "ए": "e", "ऐ": "ai", "ओ": "o",
+              "औ": "au", "ऋ": "ri", "ऑ": "o", "ॲ": "e"}
+_HI_SIGNS = {"ा": "a", "ि": "i", "ी": "i", "ु": "u", "ू": "u", "े": "e", "ै": "ai", "ो": "o", "ौ": "au",
+             "ृ": "ri", "ॉ": "o", "ॅ": "e"}
+_HI_WORDS = {"में": "mein", "मैं": "main", "है": "hai", "हैं": "hain", "नहीं": "nahi", "हूँ": "hoon", "हूं": "hoon",
+             "क्यों": "kyun", "यहाँ": "yahan", "यहां": "yahan", "वहाँ": "wahan", "वहां": "wahan", "हाँ": "haan",
+             "हां": "haan", "ठीक": "theek", "और": "aur", "भी": "bhi", "तो": "to", "कि": "ki", "थी": "thi",
+             "हम": "hum", "तुम": "tum", "आप": "aap", "मुझे": "mujhe", "उसे": "use", "कहाँ": "kahan", "कहां": "kahan"}
+
+
+def _hi_word(w):
+    if w in _HI_WORDS:
+        return _HI_WORDS[w]
+    units, i = [], 0                                # [consonants, vowel, inherent?]
+    while i < len(w):
+        ch = w[i]
+        if i + 1 < len(w) and w[i + 1] == "़" and ch + "़" in _HI_CONS:
+            ch, i = ch + "़", i + 1
+        if ch in _HI_CONS:
+            units.append([_HI_CONS[ch], "a", True])
+        elif ch == "्" and units:
+            units[-1][1], units[-1][2] = "", False   # half letter: no vowel
+            if i + 1 < len(w) and w[i + 1] in _HI_CONS:
+                nxt = _HI_CONS[w[i + 1]]
+                units[-1] = [units[-1][0] + nxt, "a", True]     # a cluster like "ky", "tr"
+                i += 1
+        elif ch in _HI_SIGNS and units:
+            units[-1][1], units[-1][2] = _HI_SIGNS[ch], False
+        elif ch in _HI_VOWELS:
+            units.append(["", _HI_VOWELS[ch], False])
+        elif ch in "ंँ" and units:
+            units[-1][1] += "n"
+        elif ch == "ः" and units:
+            units[-1][1] += "h"
+        elif ch in "।॥":
+            units.append(["", ".", False])
+        elif "०" <= ch <= "९":
+            units.append(["", str(ord(ch) - ord("०")), False])
+        else:
+            units.append(["", ch, False])
+        i += 1
+    n = len(units)
+    # Hindi drops the silent "a": at the end of a word ("kal", "utkarsh"), and between a vowel and a full
+    # vowel in the middle ("karna", not "karana")
+    for k in range(n - 1, 0, -1):
+        c, v, inherent = units[k]
+        if not (inherent and c):
+            continue
+        if k == n - 1 or (k + 1 < n and units[k + 1][0] and not units[k + 1][2] and units[k - 1][1]):
+            units[k][1] = ""
+    # a long "aa" in a closed last syllable: "naam", "kaam", "baat"
+    for k in range(n - 1):
+        if units[k][1] == "a" and not units[k][2] and k + 1 == n - 1 and units[k + 1][0] and units[k + 1][1] == "":
+            units[k][1] = "aa"
+    return "".join(c + v for c, v, _ in units)
+
+
+def hinglish(text):
+    """Hindi script in English letters, the rest unchanged: "तुम क्या कर रहे हो" -> "tum kya kar rahe ho"."""
+    if not DEVANAGARI.search(text or ""):
+        return text
+    out = re.sub(r"[ऀ-ॿ]+", lambda m: _hi_word(m.group()), text)
+    return re.sub(r"\s+([.,?!])", r"\1", out.replace("।", "."))
 HEARD = re.compile(r"<heard>(.*?)</heard>", re.S)
 WHISPER_MAX = 10 * 60 * RATE * 2          # Groq takes files up to 25 MB; 10 minutes of 16 kHz audio is 19 MB
 
@@ -991,22 +1065,25 @@ def cleanup(text, keys, settings):
     """Optional AI polish with Groq. Falls back to the plain transcript on any problem."""
     send, text = split_heard(spoken_breaks(text))
     hindi = mixed(settings)
-    hinglish = settings.get("speak") == "hinglish" and bool(DEVANAGARI.search(text))
-    if not (keys.get("groq") and (len(text.split()) > 2 or ((hindi or hinglish) and DEVANAGARI.search(text)))):
-        return text
+    roman = settings.get("speak") == "hinglish"
+    if roman and not keys.get("groq"):
+        return hinglish(text)
+    if not (keys.get("groq") and (len(text.split()) > 2 or ((hindi or roman) and INDIC.search(text)))):
+        return hinglish(text) if roman else text
     prompt = CLEANUP_PROMPT + " Keep existing line breaks. Keep names and brand spellings exactly as given."
     if hindi:
         prompt = prompt.replace(" and language;", ";") + MIXED_NOTE + (SEVERAL_HEARD if send != text else "")
-    elif hinglish:
+    elif roman:
         prompt += HINGLISH_NOTE
+        send = hinglish(send)          # already in English letters: Groq only polishes (it misspells names otherwise)
     try:
         out = groq(prompt, send, keys, settings, effort="medium" if hindi else "low")
-        if out and len(out) < len(text) * (2.5 if hindi or hinglish else 1.5) + 20:     # it cleaned, it did not answer
-            return out
+        if out and len(out) < len(text) * (2.5 if hindi or roman else 1.5) + 20:     # it cleaned, it did not answer
+            return hinglish(out) if roman else out
         log(f"cleanup rejected: {out[:200]!r}")
     except Exception as e:
         log(f"cleanup failed: {e!r}")
-    return text
+    return hinglish(text) if settings.get("speak") == "hinglish" else text
 
 
 def rewrite(text, keys, settings, mode):
@@ -2004,8 +2081,12 @@ class App:
         started = time.time()
         words = {"final": "", "partial": "", "saved": 0.0}
 
+        roman = settings.get("speak") == "hinglish"
+
         def on_words(final, partial):
             """Live words: shown on the pill, and written to disk once a second so nothing can be lost."""
+            if roman:                                 # Hinglish: Hindi words in English letters from the start
+                final, partial = hinglish(final), hinglish(partial)
             words["final"], words["partial"] = final, partial
             self.pill.set_words(final, partial)
             if time.time() - words["saved"] > 1.0:
@@ -2118,6 +2199,8 @@ class App:
                 mode = self.rewrite
             if mode:
                 final, note = await asyncio.to_thread(rewrite, text, keys, settings, mode)
+                if settings.get("speak") == "hinglish":
+                    final = hinglish(final)             # never Hindi script, even if the rewrite failed
             else:
                 final, note = await asyncio.to_thread(cleanup, text, keys, settings), None
             if mixed(settings) and DEVANAGARI.search(final) and not note:

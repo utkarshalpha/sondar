@@ -1,10 +1,10 @@
 //! Sondar, native build. Slice 1: hotkey -> microphone -> Deepgram live -> paste.
-//! While the Python app is still installed this test build listens on Ctrl+Alt+Space
-//! (press to start, press again to paste, Esc to cancel) so the two never clash.
+//! Ctrl+Win starts, Ctrl+Win again pastes, Esc cancels. Hindi comes out in English letters.
 #![windows_subsystem = "windows"]
 
 mod audio;
 mod deepgram;
+mod hinglish;
 mod hook;
 mod paste;
 mod util;
@@ -26,6 +26,7 @@ struct Session {
     cancel: Arc<AtomicBool>,
     _mic: audio::Mic,
     worker: thread::JoinHandle<Option<deepgram::Outcome>>,
+    roman: bool,
     started: Instant,
 }
 
@@ -74,7 +75,7 @@ fn begin() -> Result<Session, String> {
     let (s2, c2) = (stop.clone(), cancel.clone());
     let worker = thread::spawn(move || deepgram::run(&key, lang, audio_rx, s2, c2, started));
     log(&format!("listening ({lang})"));
-    Ok(Session { stop, cancel, _mic: mic, worker, started })
+    Ok(Session { stop, cancel, _mic: mic, worker, started, roman: lang == "hi" })
 }
 
 fn finish(s: Session) {
@@ -87,6 +88,7 @@ fn finish(s: Session) {
         return;
     };
     let text = out.text.trim().to_string();
+    let text = if s.roman { hinglish::hinglish(&text) } else { text };
     let got_final = stopped.elapsed().as_millis();
     if text.is_empty() {
         log("nothing heard");

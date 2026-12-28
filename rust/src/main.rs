@@ -75,6 +75,7 @@ fn test_clip(path: &str) {
 }
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--test") {
         if let Some(p) = args.get(i + 1) {
@@ -94,6 +95,7 @@ fn main() {
             },
             (Event::Toggle, Some(s)) => finish(s),
             (Event::Cancel, Some(s)) => {
+                util::sound("error");
                 s.cancel.store(true, Ordering::SeqCst);
                 s.stop.store(true, Ordering::SeqCst);
                 log("cancelled");
@@ -124,12 +126,14 @@ fn begin() -> Result<Session, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let (s2, c2) = (stop.clone(), cancel.clone());
     let worker = thread::spawn(move || deepgram::run(&key, lang, audio_rx, s2, c2, started));
+    util::sound("tap");
     log(&format!("listening ({lang})"));
     Ok(Session { stop, cancel, _mic: mic, worker, started, roman: lang == "hi" })
 }
 
 fn finish(s: Session) {
     let stopped = Instant::now();
+    util::sound("tap");
     s.stop.store(true, Ordering::SeqCst);
     drop(s._mic); // mic off at once
     let out = s.worker.join().ok().flatten();
@@ -141,7 +145,8 @@ fn finish(s: Session) {
     let text = if s.roman { hinglish::hinglish(&text) } else { text };
     let got_final = stopped.elapsed().as_millis();
     if text.is_empty() {
-        log("nothing heard");
+        util::sound("error");
+        log(&format!("nothing heard (mic peak {} of 32767)", audio::PEAK.load(Ordering::Relaxed)));
         return;
     }
     paste::deliver(&text);

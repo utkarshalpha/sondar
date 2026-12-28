@@ -1,5 +1,9 @@
 //! Microphone: whatever the device gives, out comes 16 kHz mono 16-bit, in 20 ms chunks.
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
+
+/// The loudest sample since the session began, 0..32767: tells a silent or wrong mic apart from bad speech.
+pub static PEAK: AtomicU32 = AtomicU32::new(0);
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -12,6 +16,8 @@ impl Mic {
         let host = cpal::default_host();
         let dev = host.default_input_device().ok_or("no microphone")?;
         let cfg = dev.default_input_config().map_err(|e| e.to_string())?;
+        PEAK.store(0, Ordering::Relaxed);
+        crate::util::log(&format!("mic: {} ({} Hz, {} ch, {:?})", dev.name().unwrap_or_default(), cfg.sample_rate().0, cfg.channels(), cfg.sample_format()));
         let rate = cfg.sample_rate().0 as f64;
         let ch = cfg.channels() as usize;
         let step = rate / 16000.0;
@@ -23,6 +29,7 @@ impl Mic {
                 if pos <= 0.0 {
                     pos += step;
                     let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    PEAK.fetch_max(v.unsigned_abs() as u32, Ordering::Relaxed);
                     out.extend_from_slice(&v.to_le_bytes());
                     if out.len() >= 640 {
                         let _ = tx.send(std::mem::replace(&mut out, Vec::with_capacity(640)));

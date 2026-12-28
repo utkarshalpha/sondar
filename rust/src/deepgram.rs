@@ -1,6 +1,6 @@
 //! One Deepgram live session on one thread: audio goes out, words come back.
-//! The socket is non-blocking (tungstenite supports that over TLS); a read timeout is not used, because
-//! a timed-out read in the middle of a TLS record leaves the connection broken on Windows.
+//! The socket is non-blocking over rustls, which keeps its own buffers, so a write that would block is never
+//! sent twice (Windows' own TLS did that and scrambled the audio).
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -40,7 +40,7 @@ fn url(lang: &str) -> String {
 fn tcp(ws: &Ws) -> Option<&TcpStream> {
     match ws.get_ref() {
         MaybeTlsStream::Plain(s) => Some(s),
-        MaybeTlsStream::NativeTls(s) => Some(s.get_ref()),
+        MaybeTlsStream::Rustls(s) => Some(s.get_ref()),
         _ => None,
     }
 }

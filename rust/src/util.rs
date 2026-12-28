@@ -41,3 +41,11 @@ pub fn memory_mb() -> u64 {
         }
     }
 }
+
+/// Plays one of the app's sounds (tap.wav, error.wav in ~/.sondar) without waiting for it.
+pub fn sound(name: &str) {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+    let p = home().join(format!("{name}.wav"));
+    let w: Vec<u16> = p.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { PlaySoundW(w.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT) };
+}

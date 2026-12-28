@@ -16,6 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use crate::Event;
 
 static TX: OnceLock<Mutex<Sender<Event>>> = OnceLock::new();
+static MASK_TX: OnceLock<Mutex<Sender<()>>> = OnceLock::new(); // the mask key is pressed on another thread: SendInput inside a hook makes Windows drop the hook
 static CTRL: AtomicBool = AtomicBool::new(false);
 static WIN: AtomicBool = AtomicBool::new(false);
 static FIRED: AtomicBool = AtomicBool::new(false); // the chord fired: wait for a key to lift before it can fire again
@@ -58,8 +59,8 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 CTRL.store(down, Ordering::SeqCst);
             }
             if is_win {
-                if !down && MASK.swap(false, Ordering::SeqCst) {
-                    tap_mask(); // before Win lifts, so Windows sees "Win + another key", not "Win alone"
+                if !down {
+                    MASK.store(false, Ordering::SeqCst);
                 }
                 WIN.store(down, Ordering::SeqCst);
             }
@@ -69,6 +70,12 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if down && (is_ctrl || is_win) && CTRL.load(Ordering::SeqCst) && WIN.load(Ordering::SeqCst) && !FIRED.swap(true, Ordering::SeqCst) {
                 MASK.store(true, Ordering::SeqCst);
                 send(Event::Toggle);
+                // while Win is still down: Windows then sees "Win + another key" and keeps the Start menu shut
+                if let Some(m) = MASK_TX.get() {
+                    if let Ok(m) = m.lock() {
+                        let _ = m.send(());
+                    }
+                }
             }
             if down && vk == 0x1B && RECORDING.load(Ordering::SeqCst) {
                 send(Event::Cancel);
@@ -81,6 +88,13 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 pub fn start(tx: Sender<Event>) {
     let _ = TX.set(Mutex::new(tx));
+    let (mtx, mrx) = std::sync::mpsc::channel::<()>();
+    let _ = MASK_TX.set(Mutex::new(mtx));
+    std::thread::spawn(move || {
+        for () in mrx {
+            tap_mask();
+        }
+    });
     std::thread::spawn(|| unsafe {
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), GetModuleHandleW(std::ptr::null()), 0);
         if hook.is_null() {

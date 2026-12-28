@@ -30,7 +30,57 @@ struct Session {
     started: Instant,
 }
 
+/// `sondar-native --test clip.wav`: the clip goes through the same Deepgram and Hinglish steps as the mic,
+/// and the result is written to ~/.sondar/native-test-out.txt. For regression tests without speaking.
+fn test_clip(path: &str) {
+    let out = util::home().join("native-test-out.txt");
+    let write = |s: &str| {
+        let _ = std::fs::write(&out, s);
+    };
+    let Ok(b) = std::fs::read(path) else { return write("ERROR cannot read clip") };
+    let find = |tag: &[u8]| (12..b.len().saturating_sub(8)).find(|&i| &b[i..i + 4] == tag);
+    let (Some(f), Some(d)) = (find(b"fmt "), find(b"data")) else { return write("ERROR not a wav") };
+    let u16at = |i: usize| u16::from_le_bytes([b[i], b[i + 1]]) as usize;
+    let (ch, rate) = (u16at(f + 10), u32::from_le_bytes([b[f + 12], b[f + 13], b[f + 14], b[f + 15]]) as f64);
+    let pcm: Vec<f32> = b[d + 8..]
+        .chunks_exact(2 * ch)
+        .map(|fr| fr.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]) as f32).sum::<f32>() / ch as f32)
+        .collect();
+    let step = rate / 16000.0;
+    let mono16: Vec<u8> = (0..((pcm.len() as f64 / step) as usize))
+        .flat_map(|i| (pcm[(i as f64 * step) as usize] as i16).to_le_bytes())
+        .collect();
+    let keys = util::load_json("keys.json");
+    let key = keys["deepgram"].as_str().unwrap_or("").trim().to_string();
+    let settings = util::load_json("settings.json");
+    let lang = if settings["speak"] == "hinglish" { "hi" } else if settings["speak"] == "mixed" { "multi" } else { "en" };
+    let (atx, arx) = mpsc::channel::<Vec<u8>>();
+    let (stop, cancel) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let s2 = stop.clone();
+    let t0 = Instant::now();
+    let w = thread::spawn(move || deepgram::run(&key, lang, arx, s2, cancel, t0));
+    for c in mono16.chunks(640) {
+        let _ = atx.send(c.to_vec());
+        thread::sleep(std::time::Duration::from_millis(20)); // real speaking speed, like the mic
+    }
+    let stopped = Instant::now();
+    stop.store(true, Ordering::SeqCst);
+    match w.join().ok().flatten() {
+        Some(o) => {
+            let text = if lang == "hi" { hinglish::hinglish(o.text.trim()) } else { o.text.trim().to_string() };
+            write(&format!("OK lang={lang} connect={}ms stop->final={}ms\n{text}", o.connect_ms, stopped.elapsed().as_millis()));
+        }
+        None => write("ERROR no result (see native-log.txt)"),
+    }
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--test") {
+        if let Some(p) = args.get(i + 1) {
+            return test_clip(p);
+        }
+    }
     let (tx, rx) = mpsc::channel::<Event>();
     hook::start(tx);
     log(&format!("native test build started, {} MB", memory_mb()));

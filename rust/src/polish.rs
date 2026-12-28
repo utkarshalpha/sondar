@@ -1,0 +1,83 @@
+//! Groq polish after you stop: fillers out, grammar and punctuation fixed, Hinglish kept in English letters.
+//! The same prompts as sondar.py's cleanup(). Any problem: the plain transcript is pasted, never nothing.
+use std::time::Duration;
+
+use crate::hinglish::hinglish;
+use crate::util::log;
+
+const CLEANUP: &str = "You clean up dictated text before it is pasted. Remove filler words (um, uh, like, you know), \
+false starts and repeats. When the speaker corrects themselves (\"no wait\", \"actually\", \"I mean\"), \
+keep only the corrected version. Fix grammar, punctuation and capitalisation. If they dictate a list, \
+format it as a list. Spoken \"new line\" / \"new paragraph\" become line breaks. Keep their words, tone \
+and language; do not summarise, answer questions, or add anything. Reply with the cleaned text only. \
+Keep existing line breaks. Keep names and brand spellings exactly as given.";
+
+const HINGLISH_NOTE: &str = "\nThe person speaks Indian English and Hinglish (Hindi and English mixed). The Hindi words are already \
+written in English letters the way Indians type Hinglish in chat (\"tum kya kar rahe ho\", \"kal milte hain\"): keep them exactly \
+like that, do not translate anything, and keep every Hindi word Hindi and every English word English, in the same order. Keep names \
+exactly as spelled. Fix only English words that were spelled by sound (for example \"let\" meaning late, \"mitting\" meaning meeting), \
+obvious number glitches: a number heard twice, as a digit and as a word in English or Hindi (\"5 five:zero\", \"5 panch\", \"10 das\") -> just the digit (\"5\", \"10\"), capital letters and punctuation. Never use Devanagari or Urdu script.";
+
+const MIXED_NOTE: &str = "\nThey speak Hindi, English or a mix of both. The transcript may show Hindi in Devanagari or in Roman letters, \
+and English words in either. Always write the result in natural, fluent English: translate the Hindi, keep English words, names, \
+numbers and technical terms as they are, and keep the meaning, tone and every detail. Casual fillers like \"yaar\", \"bhai\", \"arre\", \
+\"accha\", \"matlab\" and \"na\" are not words to translate; drop them. Never leave Devanagari or Hindi words in the result.";
+
+const MODELS: [&str; 2] = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]; // the second has its own limit when the first is full
+
+fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str) -> Result<String, u16> {
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "system", "content": system}, {"role": "user", "content": format!("<dictation>{text}</dictation>")}],
+        "temperature": 0,
+        "reasoning_effort": effort,
+    });
+    let r = ureq::post("https://api.groq.com/openai/v1/chat/completions")
+        .timeout(Duration::from_secs(8))
+        .set("Authorization", &format!("Bearer {key}"))
+        .set("Content-Type", "application/json")
+        .send_string(&body.to_string());
+    match r {
+        Ok(resp) => {
+            let v: serde_json::Value = resp.into_string().ok().and_then(|s| serde_json::from_str(&s).ok()).ok_or(0u16)?;
+            let out = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
+            let out = out.trim_start_matches("<dictation>").trim_end_matches("</dictation>").trim().to_string();
+            Ok(out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n"))
+        }
+        Err(ureq::Error::Status(code, _)) => Err(code),
+        Err(e) => {
+            log(&format!("groq network problem: {e}"));
+            Err(0)
+        }
+    }
+}
+
+/// `lang` is the Deepgram language: "hi" (Hinglish in English letters), "multi" (Hindi + English, written in English), "en".
+pub fn cleanup(text: &str, lang: &str) -> String {
+    let roman = lang == "hi";
+    let plain = if roman { hinglish(text) } else { text.to_string() };
+    let key = crate::util::load_json("keys.json")["groq"].as_str().unwrap_or("").trim().to_string();
+    if key.is_empty() || plain.split_whitespace().count() <= 2 {
+        return plain;
+    }
+    let (prompt, effort) = match lang {
+        "hi" => (format!("{CLEANUP}{HINGLISH_NOTE}"), "low"),
+        "multi" => (format!("{}{MIXED_NOTE}", CLEANUP.replace(" and language;", ";")), "medium"),
+        _ => (CLEANUP.to_string(), "low"),
+    };
+    let room = if lang == "en" { 1.5 } else { 2.5 };
+    for model in MODELS {
+        match ask(&key, model, &prompt, &plain, effort) {
+            Ok(out) if !out.is_empty() && (out.chars().count() as f64) < plain.chars().count() as f64 * room + 20.0 => {
+                return if roman { hinglish(&out) } else { out };
+            }
+            Ok(out) => {
+                log(&format!("polish rejected: {}", out.chars().take(200).collect::<String>()));
+                break;
+            }
+            Err(429) => log(&format!("groq limit reached on {model}")),
+            Err(_) => break,
+        }
+    }
+    plain
+}

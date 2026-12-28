@@ -7,6 +7,7 @@ mod deepgram;
 mod hinglish;
 mod hook;
 mod paste;
+mod polish;
 mod util;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +27,7 @@ struct Session {
     cancel: Arc<AtomicBool>,
     _mic: audio::Mic,
     worker: thread::JoinHandle<Option<deepgram::Outcome>>,
-    roman: bool,
+    lang: &'static str,
     started: Instant,
 }
 
@@ -67,8 +68,10 @@ fn test_clip(path: &str) {
     stop.store(true, Ordering::SeqCst);
     match w.join().ok().flatten() {
         Some(o) => {
-            let text = if lang == "hi" { hinglish::hinglish(o.text.trim()) } else { o.text.trim().to_string() };
-            write(&format!("OK lang={lang} connect={}ms stop->final={}ms\n{text}", o.connect_ms, stopped.elapsed().as_millis()));
+            let p = Instant::now();
+            let text = polish::cleanup(o.text.trim(), lang);
+            let polish_ms = p.elapsed().as_millis();
+            write(&format!("OK lang={lang} connect={}ms stop->pasted={}ms polish={polish_ms}ms\nRAW: {}\n{text}", o.connect_ms, stopped.elapsed().as_millis(), hinglish::hinglish(o.text.trim())));
         }
         None => write("ERROR no result (see native-log.txt)"),
     }
@@ -128,7 +131,7 @@ fn begin() -> Result<Session, String> {
     let worker = thread::spawn(move || deepgram::run(&key, lang, audio_rx, s2, c2, started));
     util::sound("tap");
     log(&format!("listening ({lang})"));
-    Ok(Session { stop, cancel, _mic: mic, worker, started, roman: lang == "hi" })
+    Ok(Session { stop, cancel, _mic: mic, worker, started, lang })
 }
 
 fn finish(s: Session) {
@@ -142,7 +145,9 @@ fn finish(s: Session) {
         return;
     };
     let text = out.text.trim().to_string();
-    let text = if s.roman { hinglish::hinglish(&text) } else { text };
+    let heard = Instant::now();
+    let text = if text.is_empty() { text } else { polish::cleanup(&text, s.lang) };
+    let polish_ms = heard.elapsed().as_millis();
     let got_final = stopped.elapsed().as_millis();
     if text.is_empty() {
         util::sound("error");
@@ -151,11 +156,12 @@ fn finish(s: Session) {
     }
     paste::deliver(&text);
     log(&format!(
-        "spoke {:.1}s | connect {} ms | first words {} ms | stop->final {} ms | stop->pasted {} ms | {} chars | {} MB",
+        "spoke {:.1}s | connect {} ms | first words {} ms | stop->final {} ms | polish {} ms | stop->pasted {} ms | {} chars | {} MB",
         stopped.duration_since(s.started).as_secs_f32(),
         out.connect_ms,
         out.first_words_ms.map(|m| m.to_string()).unwrap_or("-".into()),
         got_final,
+        polish_ms,
         stopped.elapsed().as_millis(),
         text.chars().count(),
         memory_mb()

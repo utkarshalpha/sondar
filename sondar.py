@@ -15,9 +15,9 @@ Files live in %USERPROFILE%\.sondar (keys.json, settings.json, usage.json, log.t
 
   python sondar.py                          run (opens Settings first if there is no key)
   python sondar.py --settings               open Settings (in the running copy, if there is one)
-  python sondar.py --test x.wav [--engine deepgram|speechmatics] [--speak en|mixed] [--mode formal|prompt]
+  python sondar.py --test x.wav [--engine deepgram|speechmatics] [--speak en|mixed] [--mode formal|prompt|genz]
                                             transcribe a 16 kHz mono wav and print it
-  python sondar.py --rewrite formal|prompt "some text"
+  python sondar.py --rewrite formal|prompt|genz "some text"
                                             print the text rewritten in that mode
   python sondar.py --meeting-preview out.png
                                             draw the meeting overlay on a sample slide
@@ -92,7 +92,7 @@ DEFAULTS = {
     "groq_model": "openai/gpt-oss-120b",   # AI polish, only when a Groq key is set
     "mic": "",                             # input device name; empty = Windows default
     "engine": "speechmatics",              # "speechmatics" or "deepgram"
-    "mode": "formal",                      # what Ctrl+Shift+Win does: "formal" or "prompt"
+    "mode": "formal",                      # what Ctrl+Shift+Win does: "formal", "prompt" or "genz"
     "speak": "en",                         # "en", or "mixed" for Hindi + English (always written in English)
     "my_voice_only": True,                 # leave out other people talking nearby (quieter, different speaker)
 }
@@ -179,11 +179,28 @@ Don't:
 Done when:
 - A Lighthouse check shows the page is faster.
 """ + NEVER_ANSWER
+GENZ_PROMPT = """You are the rewriting step of a voice-typing app. The user spoke a casual message to friends; the speech-to-text output is inside <dictation>. They will paste your output into WhatsApp, Instagram, Snapchat or Discord. Turn it into the text they meant to send, written the way Gen Z texts.
+""" + READING_SPEECH + """
+Exception to the language rule: if they mixed Hindi and English, keep it Hinglish, written in English letters ("bro kal milte hai fr"), never in Hindi script and never translated.
+
+Keep what they meant:
+- The same kind of message, the same people, every fact, name, number, time and plan they gave. Add no plans, opinions or details of your own.
+
+Shape:
+- all lower case, except names may stay as they are if that reads better. Light or no punctuation; no full stop at the end.
+- Short forms where they read naturally: u, ur, rn, ngl, tbh, idk, imo, btw, lol, omg, pls, thx, bc, wyd, hbu.
+- Slang only where it fits the meaning: fr, lowkey, highkey, no cap, bet, vibe, slay, mid, it's giving, bestie, bro.
+- One to three fitting emojis in the whole message (💀 😭 🔥 ✨ 🙏 😂 👀 🫶), never one after every line.
+- Keep it short. Several points: short separate lines, no bullets.
+- Plain text, no Markdown, no hashtags.
+""" + NEVER_ANSWER
 MODES = {   # what Ctrl+Shift+Win does; picked from the tray menu
     "formal": {"name": "Formal", "menu": "Formal: office and meetings", "color": (245, 166, 35, 255),
                "prompt": FORMAL_PROMPT, "room": (2.0, 160)},
     "prompt": {"name": "Prompt", "menu": "Prompt: for AI coding tools", "color": (120, 178, 255, 255),
                "prompt": PROMPT_PROMPT, "room": (3.0, 400)},
+    "genz": {"name": "Gen Z", "menu": "Gen Z: casual chats with friends", "color": (236, 112, 199, 255),
+             "prompt": GENZ_PROMPT, "room": (2.0, 120)},
 }
 os.makedirs(HOME, exist_ok=True)
 
@@ -2660,7 +2677,7 @@ def open_settings(root, app=None):
     status.pack(anchor="w")
     show_engine()
 
-    field("Groq key (optional)", "Cleans up um/uh and fixes grammar. Needed for Formal and Prompt (Ctrl+Shift+Win).")
+    field("Groq key (optional)", "Cleans up um/uh and fixes grammar. Needed for Formal, Prompt and Gen Z (Ctrl+Shift+Win).")
     gq = key_entry(body, keys.get("groq", ""), 52)
     gq.pack(anchor="w", fill="x")
 

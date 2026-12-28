@@ -34,7 +34,7 @@ Wispr Flow does more (per-app tone, snippets, team features, mobile). Sondar doe
 |---|---|
 | **Ctrl + Win** | Start talking |
 | **Ctrl + Win** again | Stop and paste the text at your cursor |
-| **Ctrl + Shift + Win** | Same, but rewritten in your mode first (Formal or Prompt) |
+| **Ctrl + Shift + Win** | Same, but rewritten in your mode first (Formal, Prompt or Gen Z) |
 | **Esc** | Cancel |
 | **Alt + Shift + Z** | Paste the last dictation again |
 
@@ -53,7 +53,7 @@ Pick a mode from the tray icon: right-click → **Modes**. Then hold Shift with 
 | **Prompt** | AI coding tools (Claude Code, Cursor, Copilot) | "add dark mode to settings dot tsx, remember it in local storage, don't touch the header" | A goal line, then **Requirements:** and **Don't:** bullets, with `settings.tsx` spelled right |
 
 - Shift counts on either press: start with Ctrl+Win and stop with Ctrl+Shift+Win, or the other way round.
-- While recording, the pill shows the mode's name (orange **Formal**, blue **Prompt**) before your words.
+- While recording, the pill shows the mode's name (orange **Formal**, blue **Prompt**, pink **Gen Z**) before your words.
 - Modes need a Groq key. If it is missing or Groq can't be reached, your words are pasted as spoken and a short note says why. Nothing is lost.
 - It only rewrites. It never answers or acts on what you said, even if you dictate a question or a command.
 

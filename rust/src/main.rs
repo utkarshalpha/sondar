@@ -1,13 +1,20 @@
-//! Sondar, native build. Slice 1: hotkey -> microphone -> Deepgram live -> paste.
+//! Sondar, native build: hotkey -> microphone -> Deepgram live -> Groq clean-up -> paste, a tray icon, and a
+//! dashboard that runs as its own process only while it is open (`--dashboard`).
 //! Ctrl+Win starts, Ctrl+Win again pastes, Esc cancels. Hindi comes out in English letters.
+//! `--open`: start (or reach the running copy) and open the dashboard.
 #![windows_subsystem = "windows"]
 
 mod audio;
+mod dashboard;
 mod deepgram;
 mod hinglish;
+mod history;
 mod hook;
 mod paste;
+mod pill;
 mod polish;
+mod styles;
+mod tray;
 mod util;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,7 +25,8 @@ use std::time::Instant;
 use util::{log, memory_mb};
 
 pub enum Event {
-    Toggle,
+    /// true: Ctrl+Shift+Win, written in your style; false: Ctrl+Win, Clean
+    Toggle(bool),
     Cancel,
 }
 
@@ -28,6 +36,7 @@ struct Session {
     _mic: audio::Mic,
     worker: thread::JoinHandle<Option<deepgram::Outcome>>,
     lang: &'static str,
+    styled: bool,
     started: Instant,
 }
 
@@ -85,22 +94,46 @@ fn main() {
             return test_clip(p);
         }
     }
+    if args.iter().any(|a| a == "--pill-demo") {
+        return pill_demo();
+    }
+    if args.iter().any(|a| a == "--dashboard") {
+        return dashboard::run(args.iter().any(|a| a == "--measure"));
+    }
+    let open = args.iter().any(|a| a == "--open");
+    if tray::already_running(open) {
+        return; // one copy only; the running one opens the dashboard
+    }
     let (tx, rx) = mpsc::channel::<Event>();
     hook::start(tx);
+    tray::start();
+    pill::start();
+    if open {
+        tray::open_dashboard();
+    }
     log(&format!("native test build started, {} MB", memory_mb()));
 
     let mut session: Option<Session> = None;
     for ev in rx {
         match (ev, session.take()) {
-            (Event::Toggle, None) => match begin() {
+            (Event::Toggle(styled), None) => match begin(styled) {
                 Ok(s) => session = Some(s),
-                Err(e) => log(&format!("could not start: {e}")),
+                Err(e) => {
+                    log(&format!("could not start: {e}"));
+                    util::sound("error");
+                    if e.contains("key") {
+                        pill::notice(pill::Icon::Err, "Add a speech key to start.", "", Some(("Open", pill::Act::History)), 8);
+                    } else {
+                        pill::notice(pill::Icon::Err, "Microphone not found.", "", Some(("Settings", pill::Act::MicSettings)), 8);
+                    }
+                }
             },
-            (Event::Toggle, Some(s)) => finish(s),
+            (Event::Toggle(_), Some(s)) => finish(s),
             (Event::Cancel, Some(s)) => {
                 util::sound("error");
                 s.cancel.store(true, Ordering::SeqCst);
                 s.stop.store(true, Ordering::SeqCst);
+                pill::show(pill::State::Cancelled);
                 log("cancelled");
             }
             (Event::Cancel, None) => {}
@@ -109,18 +142,13 @@ fn main() {
     }
 }
 
-fn begin() -> Result<Session, String> {
+fn begin(styled: bool) -> Result<Session, String> {
     let keys = util::load_json("keys.json");
     let key = keys["deepgram"].as_str().unwrap_or("").trim().to_string();
     if key.is_empty() {
         return Err("no Deepgram key in Settings".into());
     }
-    let settings = util::load_json("settings.json");
-    let lang = match settings["speak"].as_str().unwrap_or("en") {
-        "hinglish" => "hi",
-        "mixed" => "multi",
-        _ => "en",
-    };
+    let lang = lang();
     let started = Instant::now();
     let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>();
     // the socket opens while the mic already records: nothing said in the first second is lost
@@ -130,8 +158,14 @@ fn begin() -> Result<Session, String> {
     let (s2, c2) = (stop.clone(), cancel.clone());
     let worker = thread::spawn(move || deepgram::run(&key, lang, audio_rx, s2, c2, started));
     util::sound("tap");
-    log(&format!("listening ({lang})"));
-    Ok(Session { stop, cancel, _mic: mic, worker, started, lang })
+    log(&format!("listening ({lang}{})", if styled { ", style" } else { "" }));
+    let style = styled.then(|| match util::load_json("settings.json")["mode"].as_str().unwrap_or("formal") {
+        "prompt" => "Prompt".to_string(),
+        "genz" => "Gen Z".to_string(),
+        _ => "Formal".to_string(),
+    });
+    pill::show(pill::State::Listening { style });
+    Ok(Session { stop, cancel, _mic: mic, worker, started, lang, styled })
 }
 
 fn finish(s: Session) {
@@ -139,22 +173,71 @@ fn finish(s: Session) {
     util::sound("tap");
     s.stop.store(true, Ordering::SeqCst);
     drop(s._mic); // mic off at once
+    crate::audio::LEVEL.store(0, Ordering::Relaxed);
+    pill::show(pill::State::Writing);
     let out = s.worker.join().ok().flatten();
     let Some(out) = out else {
         log("no result");
+        pill::show(pill::State::Hidden);
         return;
     };
-    let text = out.text.trim().to_string();
+    let mut saved: Option<std::path::PathBuf> = None;
+    let mut text = out.text.trim().to_string();
+    let spoke = out.audio.len() as f32 / 32000.0;
+    // the live link broke, or came back empty although you spoke: send the whole recording again
+    if out.broken || (text.is_empty() && spoke > 1.5 && audio::PEAK.load(Ordering::Relaxed) > 1500) {
+        log(&format!("live result incomplete ({} chars for {spoke:.0}s): sending the whole recording", text.len()));
+        let key = util::load_json("keys.json")["deepgram"].as_str().unwrap_or("").trim().to_string();
+        match deepgram::transcribe_file(&key, s.lang, &out.audio) {
+            Some(t) if t.trim().chars().count() >= text.chars().count() => text = t.trim().to_string(),
+            Some(_) => {}
+            None => {
+                // no internet: keep the recording so it is never lost
+                let dir = util::home().join("unsent recordings");
+                let _ = std::fs::create_dir_all(&dir);
+                let (y, m, d, h, mi) = history::now();
+                let f = dir.join(format!("{y}-{m:02}-{d:02} {h:02}.{mi:02}.wav"));
+                let _ = std::fs::write(&f, deepgram::wav(&out.audio));
+                log(&format!("no internet: recording kept in {}", f.display()));
+                saved = Some(f);
+            }
+        }
+    }
+    let _ = std::fs::write(util::home().join("last recording.wav"), deepgram::wav(&out.audio));
     let heard = Instant::now();
-    let text = if text.is_empty() { text } else { polish::cleanup(&text, s.lang) };
+    let text = if text.is_empty() {
+        text
+    } else if s.styled {
+        let mode = util::load_json("settings.json")["mode"].as_str().unwrap_or("formal").to_string();
+        polish::rewrite(&text, s.lang, &mode)
+    } else {
+        polish::cleanup(&text, s.lang)
+    };
     let polish_ms = heard.elapsed().as_millis();
     let got_final = stopped.elapsed().as_millis();
     if text.is_empty() {
         util::sound("error");
-        log(&format!("nothing heard (mic peak {} of 32767)", audio::PEAK.load(Ordering::Relaxed)));
+        if let Some(f) = saved {
+            pill::notice(pill::Icon::Err, "No internet.", "Recording saved.", Some(("Retry", pill::Act::Retry(f.to_string_lossy().into()))), 20);
+            return;
+        }
+        let peak = audio::PEAK.load(Ordering::Relaxed);
+        log(&format!("nothing heard (mic peak {peak} of 32767)"));
+        let hint = if peak < 1500 { "Check your mic." } else { "Try a bit closer." };
+        pill::notice(pill::Icon::Warn, "Nothing heard.", hint, Some(("Settings", pill::Act::SoundSettings)), 6);
         return;
     }
-    paste::deliver(&text);
+    let busy = polish::BUSY.load(Ordering::Relaxed);
+    if paste::can_paste() && paste::deliver(&text) {
+        let note = busy.then(|| "as spoken, clean-up unavailable".to_string());
+        pill::show(pill::State::Pasted { words: text.split_whitespace().count(), note });
+    } else {
+        paste::copy(&text);
+        log("nowhere to paste: showed the card");
+        pill::show(pill::State::Card { title: "Not pasted. Copied to clipboard.".into(), text: text.clone() });
+    }
+    history::remember(&text);
+    history::add_usage(stopped.duration_since(s.started).as_secs_f32());
     log(&format!(
         "spoke {:.1}s | connect {} ms | first words {} ms | stop->final {} ms | polish {} ms | stop->pasted {} ms | {} chars | {} MB",
         stopped.duration_since(s.started).as_secs_f32(),
@@ -166,4 +249,81 @@ fn finish(s: Session) {
         text.chars().count(),
         memory_mb()
     ));
+}
+
+/// What you speak, from Settings: Deepgram's language code.
+fn lang() -> &'static str {
+    match util::load_json("settings.json")["speak"].as_str().unwrap_or("en") {
+        "hinglish" => "hi",
+        "mixed" => "multi",
+        _ => "en",
+    }
+}
+
+/// The pill's Retry: a recording kept while offline goes out again; the text lands on the clipboard and the card.
+pub fn retry_unsent(path: &str) {
+    let Ok(b) = std::fs::read(path) else { return pill::show(pill::State::Hidden) };
+    let key = util::load_json("keys.json")["deepgram"].as_str().unwrap_or("").trim().to_string();
+    let lang = lang();
+    match deepgram::transcribe_file(&key, lang, b.get(44..).unwrap_or(&[])) {
+        Some(t) if !t.trim().is_empty() => {
+            let text = polish::cleanup(t.trim(), lang);
+            paste::copy(&text);
+            history::remember(&text);
+            let _ = std::fs::remove_file(path);
+            log("unsent recording sent");
+            pill::show(pill::State::Card { title: "Sent. Copied to clipboard.".into(), text });
+        }
+        Some(_) => {
+            let _ = std::fs::remove_file(path);
+            pill::notice(pill::Icon::Warn, "Nothing heard.", "The recording was silent.", None, 5);
+        }
+        None => pill::notice(pill::Icon::Err, "Still offline.", "Recording saved.", Some(("Retry", pill::Act::Retry(path.to_string()))), 20),
+    }
+}
+
+/// `--pill-demo`: every pill state in turn, 2 s each, for checking the look without speaking.
+fn pill_demo() {
+    use pill::{Act, Icon, State};
+    pill::start();
+    thread::sleep(std::time::Duration::from_millis(400));
+    let words = "so kal ki meeting mein thoda late ho jaunga please text bhej dena before 5 baje aur Rahul ko bhi bata dena";
+    let talk = |n: usize| {
+        for i in 0..n {
+            let w: Vec<&str> = words.split(' ').collect();
+            pill::live(&w[..(i * 2 + 2).min(w.len())].join(" "));
+            audio::LEVEL.store([3000, 9000, 6000, 12000, 4000, 8000][i % 6], Ordering::Relaxed);
+            thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    let wait = || thread::sleep(std::time::Duration::from_millis(2000));
+    pill::show(State::Listening { style: None });
+    talk(20);
+    pill::show(State::Listening { style: Some("Formal".into()) });
+    pill::live("please share the deck before friday");
+    talk(0);
+    wait();
+    pill::show(State::Writing);
+    pill::live("Kal ki meeting mein thoda late ho jaunga.");
+    wait();
+    pill::show(State::Pasted { words: 12, note: None });
+    wait();
+    pill::show(State::Card { title: "Not pasted. Copied to clipboard.".into(), text: "Kal ki meeting mein thoda late ho jaunga, please text bhej dena before 5 baje aur Rahul ko bhi bata dena.".into() });
+    wait();
+    pill::notice(Icon::Err, "No internet.", "Recording saved.", Some(("Retry", Act::Retry(String::new()))), 20);
+    wait();
+    pill::show(State::Listening { style: None });
+    pill::offline();
+    wait();
+    pill::notice(Icon::Warn, "Nothing heard.", "Check your mic.", Some(("Settings", Act::SoundSettings)), 6);
+    wait();
+    pill::notice(Icon::Err, "Microphone not found.", "", Some(("Settings", Act::MicSettings)), 8);
+    wait();
+    pill::show(State::Pasted { words: 30, note: Some("as spoken, clean-up unavailable".into()) });
+    wait();
+    pill::show(State::Cancelled);
+    wait();
+    pill::notice(Icon::Err, "Add a speech key to start.", "", Some(("Open", Act::History)), 8);
+    wait();
+    log(&format!("pill demo done, {} MB", memory_mb()));
 }

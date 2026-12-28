@@ -25,7 +25,7 @@ numbers and technical terms as they are, and keep the meaning, tone and every de
 
 const MODELS: [&str; 2] = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]; // the second has its own limit when the first is full
 
-fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str) -> Result<String, u16> {
+fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str, secs: u64) -> Result<String, u16> {
     let body = serde_json::json!({
         "model": model,
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": format!("<dictation>{text}</dictation>")}],
@@ -33,7 +33,7 @@ fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str) -> Result
         "reasoning_effort": effort,
     });
     let r = ureq::post("https://api.groq.com/openai/v1/chat/completions")
-        .timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(secs))
         .set("Authorization", &format!("Bearer {key}"))
         .set("Content-Type", "application/json")
         .send_string(&body.to_string());
@@ -53,7 +53,20 @@ fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str) -> Result
 }
 
 /// `lang` is the Deepgram language: "hi" (Hinglish in English letters), "multi" (Hindi + English, written in English), "en".
+/// The Dictionary words, as a line for the prompts.
+fn words_note() -> String {
+    let w = crate::util::words();
+    if w.is_empty() {
+        return String::new();
+    }
+    format!("\n\nThe speaker's own words. When one of these was said (even if heard slightly differently), spell it exactly like this: {}.", w.join(", "))
+}
+
+/// The last clean-up could not reach Groq (busy, limit, offline): the words went out as spoken.
+pub static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub fn cleanup(text: &str, lang: &str) -> String {
+    BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
     let roman = lang == "hi";
     let plain = if roman { hinglish(text) } else { text.to_string() };
     let key = crate::util::load_json("keys.json")["groq"].as_str().unwrap_or("").trim().to_string();
@@ -65,9 +78,10 @@ pub fn cleanup(text: &str, lang: &str) -> String {
         "multi" => (format!("{}{MIXED_NOTE}", CLEANUP.replace(" and language;", ";")), "medium"),
         _ => (CLEANUP.to_string(), "low"),
     };
+    let prompt = format!("{prompt}{}", words_note());
     let room = if lang == "en" { 1.5 } else { 2.5 };
     for model in MODELS {
-        match ask(&key, model, &prompt, &plain, effort) {
+        match ask(&key, model, &prompt, &plain, effort, 8) {
             Ok(out) if !out.is_empty() && (out.chars().count() as f64) < plain.chars().count() as f64 * room + 20.0 => {
                 return if roman { hinglish(&out) } else { out };
             }
@@ -79,5 +93,41 @@ pub fn cleanup(text: &str, lang: &str) -> String {
             Err(_) => break,
         }
     }
+    BUSY.store(true, std::sync::atomic::Ordering::Relaxed);
     plain
+}
+
+/// Ctrl+Shift+Win: written in your style ("formal", "prompt" or "genz"). Any problem: Clean instead, never nothing.
+pub fn rewrite(text: &str, lang: &str, mode: &str) -> String {
+    BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
+    let (base, mut times, extra) = match mode {
+        "prompt" => (crate::styles::PROMPT, 3.0, 400.0),
+        "genz" => (crate::styles::GENZ, 2.0, 120.0),
+        _ => (crate::styles::FORMAL, 2.0, 160.0),
+    };
+    let key = crate::util::load_json("keys.json")["groq"].as_str().unwrap_or("").trim().to_string();
+    let plain = if lang == "hi" { hinglish(text) } else { text.to_string() };
+    if key.is_empty() || plain.split_whitespace().count() <= 2 {
+        return cleanup(text, lang);
+    }
+    let mut prompt = format!("{base}{}", words_note());
+    if lang == "multi" {
+        times += 1.0;
+        prompt.push_str(MIXED_NOTE);
+    }
+    for model in MODELS {
+        match ask(&key, model, &prompt, &plain, "medium", 15) {
+            Ok(out) if !out.is_empty() && !out.contains("```") && (out.chars().count() as f64) < plain.chars().count() as f64 * times + extra => {
+                let out = out.replace("**", "");
+                return if lang == "hi" && mode == "genz" { hinglish(&out) } else { out };
+            }
+            Ok(out) => {
+                log(&format!("{mode} rejected: {}", out.chars().take(200).collect::<String>()));
+                break;
+            }
+            Err(429) => log(&format!("groq limit reached on {model}")),
+            Err(_) => break,
+        }
+    }
+    cleanup(text, lang)
 }

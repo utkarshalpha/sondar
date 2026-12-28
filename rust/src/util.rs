@@ -13,6 +13,23 @@ pub fn load_json(name: &str) -> serde_json::Value {
         .unwrap_or(serde_json::Value::Null)
 }
 
+/// Your Dictionary words (settings.json "words"): names and terms Sondar must spell your way.
+pub fn words() -> Vec<String> {
+    load_json("settings.json")["words"].as_array().map(|a| a.iter().filter_map(|w| w.as_str()).map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default()
+}
+
+/// Writes one setting into settings.json, keeping the rest.
+pub fn save_setting(key: &str, v: serde_json::Value) {
+    let mut s = load_json("settings.json");
+    if !s.is_object() {
+        s = serde_json::json!({});
+    }
+    s[key] = v;
+    if let Ok(t) = serde_json::to_string_pretty(&s) {
+        let _ = std::fs::write(home().join("settings.json"), t);
+    }
+}
+
 pub fn log(msg: &str) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

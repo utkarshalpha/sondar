@@ -19,7 +19,7 @@ fn open() -> bool {
     false
 }
 
-fn get_text() -> Option<Vec<u16>> {
+pub(crate) fn get_text() -> Option<Vec<u16>> {
     if !open() {
         return None;
     }
@@ -82,19 +82,38 @@ fn wait_for_keys() {
     }
 }
 
-pub fn deliver(text: &str) {
+/// Pastes with Ctrl+V. The text stays on the clipboard afterwards, so if the paste did not land
+/// (focus moved, a field that takes no typing), Ctrl+V still has it.
+pub fn deliver(text: &str) -> bool {
     wait_for_keys();
-    let old = get_text();
     let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     if !set_text(&w) {
         crate::util::log("clipboard busy");
-        return;
+        return false;
     }
     let v = 0x56;
     let seq = [key(VK_CONTROL, false), key(v, false), key(v, true), key(VK_CONTROL, true)];
     unsafe { SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-    std::thread::sleep(Duration::from_millis(350));
-    if let Some(o) = old {
-        set_text(&o);
+    true
+}
+
+/// Is there somewhere to type? The desktop, the taskbar or nothing focused: no, the card shows the text instead.
+pub fn can_paste() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    unsafe {
+        let h = GetForegroundWindow();
+        if h.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(h, buf.as_mut_ptr(), 64).max(0) as usize;
+        let c = String::from_utf16_lossy(&buf[..n]);
+        !matches!(c.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "SondarPill" | "SondarDashboard" | "SondarTray")
     }
+}
+
+/// Puts text on the clipboard (the dashboard's Copy button).
+pub fn copy(text: &str) -> bool {
+    let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    set_text(&w)
 }

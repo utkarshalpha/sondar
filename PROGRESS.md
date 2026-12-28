@@ -1,9 +1,9 @@
 # Sondar: road to production
 
-Updated every chat. Last update: 2026-12-28.
+Updated every chat. Last update: 2026-12-29.
 
 ```
-Overall   [#######-------------]  35%
+Overall   [############--------]  60%
 ```
 
 | # | Stage | Progress | State |
@@ -12,9 +12,9 @@ Overall   [#######-------------]  35%
 | 2 | Gen Z style (third mode) | `[##########]` 100% | done, commit 4a94901, not installed yet |
 | 3 | Pick the new app stack | `[##########]` 100% | Rust + Win32, built on PC-47 in the background |
 | 4 | Rust app, slice 1: hotkey -> mic -> Deepgram -> paste | `[########--]` 80% | built: 388 KB file, 1.4 MB memory; waiting for your test (Ctrl+Alt+Space) |
-| 5 | Rust app, the rest: pill, tray, settings, modes, Hinglish, sign-in, meetings | `[----------]` 0% | after slice 1 is measured |
+| 5 | Rust app, the rest: pill, tray, settings, modes, Hinglish, sign-in, meetings | `[#######---]` 70% | pill (all states), tray, styles, dictionary, never-lose-words done and installed; sign-in and meetings left |
 | 6 | Faster paste after you stop talking | `[----------]` 0% | pipeline change, works in Python and Rust |
-| 7 | Logo + sign-in page + dashboard redesign | `[#---------]` 10% | logo tool installed; images first, you pick |
+| 7 | Logo + sign-in page + dashboard redesign | `[#######---]` 70% | mono logo, glass dashboard (Home, History, Styles, Dictionary, Settings, Invite) done; sign-in page left |
 | 8 | Production launch (see checklist) | `[#---------]` 10% | needs your decisions |
 
 ## Where we are now (baseline, Python build 2ee7c7a)
@@ -64,3 +64,18 @@ The wait after you stop is mostly network (Deepgram finishing + Groq), so stage 
 - 2026-12-28: Rust slice 1 built on PC-47 (388 KB, 1.4 MB idle). Fixed Python build installed (no more Urdu). Progress board now in every chat with a Project map.
 - 2026-12-28: Gen Z mode added and tested. Framework research done. LogoLoom (logo tool) installed in `Documents\Sondar Plans\logo-tools`.
 - 2026-12-17: Hinglish in English letters, old logo back (17bb703).
+
+## 2026-12-29
+
+```
+background app   about 2.4 MB private memory (pill included)
+dashboard        about 8.4 MB while open, 0 when closed (own process)
+exe              about 7.3 MB
+```
+
+- Never lose words: the whole recording is kept; if the live link breaks it is sent again in one go; offline it is saved in ~/.sondar/unsent recordings with Retry on the pill.
+- The text stays on the clipboard after pasting. Nowhere to paste (desktop, taskbar): a card with the text and Copy.
+- Pill: small, black and white, live words, voice bars, every error state. `sondar-native --pill-demo` plays them all.
+- Glass: Windows' own Acrylic (the older trick drew black on new Windows), stays when unfocused; Clear / Light / Balanced / Frosted.
+- Dictionary words go to Deepgram (English) and to the clean-up prompt.
+- Logo: black circle with four white voice bars.

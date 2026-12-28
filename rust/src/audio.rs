@@ -4,6 +4,8 @@ use std::sync::mpsc::Sender;
 
 /// The loudest sample since the session began, 0..32767: tells a silent or wrong mic apart from bad speech.
 pub static PEAK: AtomicU32 = AtomicU32::new(0);
+/// The loudest sample of the latest 20 ms: the pill's level bars.
+pub static LEVEL: AtomicU32 = AtomicU32::new(0);
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -23,6 +25,7 @@ impl Mic {
         let step = rate / 16000.0;
         let mut pos = 0.0f64; // where the next 16 kHz sample falls, in device samples
         let mut out: Vec<u8> = Vec::with_capacity(640);
+        let mut loud = 0u32;
         let mut push = move |mono: &mut dyn Iterator<Item = f32>| {
             for s in mono {
                 pos -= 1.0;
@@ -30,8 +33,10 @@ impl Mic {
                     pos += step;
                     let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
                     PEAK.fetch_max(v.unsigned_abs() as u32, Ordering::Relaxed);
+                    loud = loud.max(v.unsigned_abs() as u32);
                     out.extend_from_slice(&v.to_le_bytes());
                     if out.len() >= 640 {
+                        LEVEL.store(std::mem::take(&mut loud), Ordering::Relaxed);
                         let _ = tx.send(std::mem::replace(&mut out, Vec::with_capacity(640)));
                     }
                 }

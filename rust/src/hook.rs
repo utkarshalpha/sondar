@@ -1,6 +1,6 @@
 //! Low-level keyboard hook on its own thread. It only flips flags and sends an event, so Windows never
 //! waits on it (a slow hook is what made the Python app miss keys when memory was low).
-//! Ctrl+Win starts, Ctrl+Win again pastes, Esc cancels while recording.
+//! Ctrl+Win starts (Clean), Ctrl+Shift+Win starts in your style, either again pastes, Esc cancels while recording.
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
@@ -19,6 +19,7 @@ static TX: OnceLock<Mutex<Sender<Event>>> = OnceLock::new();
 static MASK_TX: OnceLock<Mutex<Sender<()>>> = OnceLock::new(); // the mask key is pressed on another thread: SendInput inside a hook makes Windows drop the hook
 static CTRL: AtomicBool = AtomicBool::new(false);
 static WIN: AtomicBool = AtomicBool::new(false);
+static SHIFT: AtomicBool = AtomicBool::new(false);
 static FIRED: AtomicBool = AtomicBool::new(false); // the chord fired: wait for a key to lift before it can fire again
 static MASK: AtomicBool = AtomicBool::new(false); // Win was part of the chord: keep the Start menu shut
 static RECORDING: AtomicBool = AtomicBool::new(false);
@@ -58,6 +59,9 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             if is_ctrl {
                 CTRL.store(down, Ordering::SeqCst);
             }
+            if matches!(vk, 0x10 | 0xA0 | 0xA1) {
+                SHIFT.store(down, Ordering::SeqCst);
+            }
             if is_win {
                 if !down {
                     MASK.store(false, Ordering::SeqCst);
@@ -69,7 +73,7 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             if down && (is_ctrl || is_win) && CTRL.load(Ordering::SeqCst) && WIN.load(Ordering::SeqCst) && !FIRED.swap(true, Ordering::SeqCst) {
                 MASK.store(true, Ordering::SeqCst);
-                send(Event::Toggle);
+                send(Event::Toggle(SHIFT.load(Ordering::SeqCst)));
                 // while Win is still down: Windows then sees "Win + another key" and keeps the Start menu shut
                 if let Some(m) = MASK_TX.get() {
                     if let Ok(m) = m.lock() {

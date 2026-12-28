@@ -297,7 +297,15 @@ struct Pal {
     ghost: u32,
 }
 
+/// Colours, with the pill's glass following Settings > Look: Clear shows the most of what is behind.
 fn palette() -> Pal {
+    let a = [0xA8u32, 0xC8, 0xE0, 0xF5][crate::util::load_json("settings.json")["glass"].as_i64().unwrap_or(2).clamp(0, 3) as usize];
+    let mut p = palette_solid();
+    p.bg = (a << 24) | (p.bg & 0x00FF_FFFF);
+    p
+}
+
+fn palette_solid() -> Pal {
     if crate::dashboard::system_dark() {
         Pal { bg: 0xF20E0E10, edge: 0x22FFFFFF, ink: 0xFFF4F4F5, dim: 0x8CF4F4F5, bars: 0xFFF4F4F5, ghost: 0x1FFFFFFF }
     } else {
@@ -377,9 +385,6 @@ fn icon_color(i: Icon) -> u32 {
     }
 }
 
-fn mmss(secs: u64) -> String {
-    format!("{}:{:02}", secs / 60, secs % 60)
-}
 
 fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) -> (Vec<It>, f32, f32) {
     // items, left padding, right padding (logical px)
@@ -397,10 +402,11 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
             v.push(It::Gap(10.0));
             if let Some(st) = style {
                 v.push(It::Tag(st.clone()));
-                v.push(It::Gap(8.0));
+            } else if let Some(It::Gap(_)) = v.last() {
+                v.pop();
             }
-            v.push(It::Txt { s: mmss(since.elapsed().as_secs()), k: 2, color: p.dim, maxw: 50.0, fade: false, shimmer: false });
-            (v, 12.0, 12.0)
+            let _ = since;
+            (v, 12.0, 14.0)
         }
         State::Writing => {
             let t = if live.trim().is_empty() { s("Writing") } else { live.trim().to_string() };
@@ -624,7 +630,8 @@ fn place(ui: &mut Ui) {
         let (mut dx, mut dy) = (96u32, 96u32);
         GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         let w = mi.rcWork;
-        ui.anchor = ((w.left + w.right) / 2, w.bottom - (10.0 * dx as f32 / 96.0) as i32, dx as f32 / 96.0);
+        // well above the bottom edge, clear of the taskbar and of floating docks
+        ui.anchor = ((w.left + w.right) / 2, w.bottom - (48.0 * dx as f32 / 96.0) as i32, dx as f32 / 96.0);
     }
 }
 

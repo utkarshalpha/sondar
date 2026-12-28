@@ -104,6 +104,25 @@ slint::slint! {
         Rectangle { y: 0; height: parent.height - 3px; border-radius: 7px; background: #FBF8F2; }
         txt := Text { y: 4px; text: t; font-size: 17px; font-weight: 600; color: #0E1A3A; }
     }
+    component KeyS inherits Rectangle {
+        in property <string> t;
+        width: kt.preferred-width + 14px; height: 24px; border-radius: 6px;
+        background: T.chip; border-width: 1px; border-color: T.edge;
+        kt := Text { text: t; font-size: 11.5px; font-weight: 700; color: T.ink; }
+    }
+    component Seg inherits Rectangle {
+        in property <string> value;
+        callback picked(string);
+        height: 32px; border-radius: 9px; background: T.chip; horizontal-stretch: 1;
+        HorizontalLayout { padding: 3px; spacing: 3px;
+            for k[i] in ["formal", "prompt", "genz"]: Rectangle {
+                border-radius: 7px; background: k == root.value ? T.blue : (sa.has-hover ? T.chiphover : transparent);
+                animate background { duration: 120ms; }
+                sa := TouchArea { clicked => { root.picked(k); } }
+                Text { text: ["Formal", "Prompt", "Gen Z"][i]; font-size: 12.5px; font-weight: 700; color: k == root.value ? #ffffff : T.ink; }
+            }
+        }
+    }
     component Style inherits Rectangle {
         in property <string> name;
         in property <string> note;
@@ -161,6 +180,7 @@ slint::slint! {
         in property <string> initial;
         in property <string> last;
         in property <[float]> bars;
+        in property <[string]> bar-labels;
         in property <[string]> days;
         in property <string> week-words;
         in property <string> today-words;
@@ -218,83 +238,77 @@ slint::slint! {
                 }
                 Rectangle {
                     border-radius: 14px; background: T.main; border-width: 1px; border-color: T.edge;
-                    // Home
-                    if root.page == 0: VerticalLayout {
-                        padding: 14px; spacing: 12px;
-                        Rectangle {
-                            height: 160px; border-radius: 12px; background: T.hero;
-                            VerticalLayout {
-                                padding: 20px; spacing: 8px;
-                                Text { text: "Hello " + root.name; font-size: 13px; font-weight: 600; color: #ffffffcc; }
-                                HorizontalLayout { spacing: 8px; alignment: start; height: 36px;
-                                    Text { text: "Press"; font-size: 28px; font-weight: 700; color: white; vertical-alignment: center; }
-                                    VerticalLayout { alignment: center; Key { t: "Ctrl"; } }
-                                    VerticalLayout { alignment: center; Key { t: "Win"; } }
-                                    Text { text: "and just talk."; font-size: 28px; font-weight: 700; color: white; vertical-alignment: center; }
-                                }
-                                Text { text: "Press them again and your words appear wherever your cursor is. Esc cancels."; font-size: 13.5px; color: #ffffffdd; }
-                                if root.last != "": HorizontalLayout { alignment: start; height: 32px;
-                                    Rectangle { width: min(560px, lt.preferred-width + 90px); border-radius: 16px; background: white;
-                                        HorizontalLayout { padding-left: 14px; padding-right: 14px; spacing: 8px;
-                                            Text { text: "Last"; font-size: 11px; font-weight: 700; color: T.blue; vertical-alignment: center; }
-                                            lt := Text { text: root.last; vertical-alignment: center; color: #0B1226; overflow: elide; }
-                                        } }
-                                }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
-                            Card {
-                                title: "This week";
-                                HorizontalLayout {
-                                    spacing: 8px; height: 82px;
-                                    for h[i] in root.bars: VerticalLayout {
-                                        alignment: end; spacing: 4px;
-                                        Rectangle { height: max(4px, 62px * h); border-radius: 5px; background: i == root.bars.length - 1 ? T.blue : T.barsoft; }
-                                        Text { text: root.days[i]; font-size: 10px; color: T.sub; horizontal-alignment: center; }
+                    // Home: scrolls when the window is small, nothing is cut off
+                    if root.page == 0: hf := Flickable {
+                        content-height: hv.preferred-height;
+                        hv := VerticalLayout {
+                            width: hf.width; padding: 14px; spacing: 12px; alignment: start;
+                            Rectangle {
+                                border-radius: 12px; background: T.hero;
+                                VerticalLayout {
+                                    padding: 20px; spacing: 10px;
+                                    Text { text: "Hello " + root.name; font-size: 13px; font-weight: 600; color: #ffffffcc; }
+                                    HorizontalLayout { spacing: 8px; alignment: start; height: 34px;
+                                        Text { text: "Press"; font-size: 24px; font-weight: 700; color: white; vertical-alignment: center; }
+                                        VerticalLayout { alignment: center; Key { t: "Ctrl"; } }
+                                        VerticalLayout { alignment: center; Key { t: "Win"; } }
+                                        Text { text: "and talk."; font-size: 24px; font-weight: 700; color: white; vertical-alignment: center; }
+                                    }
+                                    Text { text: "Press them again to paste where your cursor is. Esc cancels."; font-size: 13px; color: #ffffffd0; wrap: word-wrap; }
+                                    if root.last != "": HorizontalLayout { alignment: start; height: 30px;
+                                        Rectangle { width: min(hv.width - 68px, lt.preferred-width + 76px); border-radius: 15px; background: #ffffff;
+                                            HorizontalLayout { padding-left: 12px; padding-right: 14px; spacing: 8px;
+                                                Text { text: "Last"; font-size: 11px; font-weight: 700; color: T.blue; vertical-alignment: center; }
+                                                lt := Text { text: root.last; vertical-alignment: center; color: #0B1226; overflow: elide; }
+                                            } }
                                     }
                                 }
-                                HorizontalLayout { spacing: 10px;
-                                    VerticalLayout { Text { text: root.week-words; font-size: 22px; font-weight: 700; color: T.ink; } Text { text: "words this week"; font-size: 11px; color: T.sub; } }
-                                    VerticalLayout { Text { text: root.today-words; font-size: 22px; font-weight: 700; color: T.ink; } Text { text: "today"; font-size: 11px; color: T.sub; } }
-                                    VerticalLayout { Text { text: root.saved; font-size: 22px; font-weight: 700; color: T.ink; } Text { text: "typing saved"; font-size: 11px; color: T.sub; } }
-                                }
                             }
-                            Card {
-                                title: "How Sondar writes";
-                                Rectangle {
-                                    height: 52px; border-radius: 9px; background: T.blue;
-                                    HorizontalLayout { padding-left: 12px; padding-right: 12px;
-                                        VerticalLayout { alignment: center;
-                                            Text { text: "Clean  ·  always on"; font-weight: 700; color: #ffffff; }
-                                            Text { text: "Every dictation: fillers out, grammar and punctuation fixed"; font-size: 11px; color: #ffffffcc; overflow: elide; } }
-                                        Text { text: "Ctrl + Win"; font-size: 11.5px; font-weight: 700; color: #ffffff; horizontal-alignment: right; vertical-alignment: center; }
+                            HorizontalLayout {
+                                spacing: 12px;
+                                Card {
+                                    title: "This week"; horizontal-stretch: 1; preferred-width: 100px;
+                                    HorizontalLayout { spacing: 6px; alignment: start;
+                                        Text { text: root.week-words; font-size: 22px; font-weight: 700; color: T.ink; vertical-alignment: bottom; }
+                                        Text { text: "words"; font-size: 13px; color: T.sub; vertical-alignment: bottom; }
+                                    }
+                                    Text { text: root.today-words + " today  ·  " + root.saved + " of typing saved"; font-size: 12px; color: T.sub; overflow: elide; }
+                                    HorizontalLayout {
+                                        spacing: 6px; height: 112px;
+                                        for h[i] in root.bars: VerticalLayout {
+                                            alignment: end; spacing: 4px;
+                                            Text { text: root.bar-labels[i]; font-size: 10.5px; font-weight: 600; horizontal-alignment: center; color: i == root.bars.length - 1 ? T.ink : T.sub; }
+                                            Rectangle { height: max(3px, 70px * h); border-radius: 4px; background: i == root.bars.length - 1 ? T.blue : T.barsoft; }
+                                            Text { text: root.days[i]; font-size: 10.5px; horizontal-alignment: center; color: i == root.bars.length - 1 ? T.ink : T.sub; font-weight: i == root.bars.length - 1 ? 700 : 400; }
+                                        }
                                     }
                                 }
-                                Text { text: "Your style  ·  Ctrl + Shift + Win"; font-size: 12px; font-weight: 700; color: T.sub; }
-                                HorizontalLayout { spacing: 8px;
-                                    Style { name: "Formal"; note: "Email, work chat"; on: root.mode == "formal"; clicked => { root.pick-style("formal"); } }
-                                    Style { name: "Prompt"; note: "AI coding tools"; on: root.mode == "prompt"; clicked => { root.pick-style("prompt"); } }
-                                    Style { name: "Gen Z"; note: "lowercase, emojis"; on: root.mode == "genz"; clicked => { root.pick-style("genz"); } }
+                                Card {
+                                    title: "Shortcuts"; horizontal-stretch: 1; preferred-width: 100px;
+                                    HorizontalLayout { spacing: 10px; height: 28px;
+                                        HorizontalLayout { width: 124px; spacing: 4px; alignment: start; KeyS { t: "Ctrl"; } KeyS { t: "Win"; } }
+                                        Text { text: "Clean"; font-weight: 700; color: T.ink; vertical-alignment: center; }
+                                        Text { text: "fillers out, grammar fixed"; font-size: 12px; color: T.sub; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                                    }
+                                    HorizontalLayout { spacing: 10px; height: 34px;
+                                        HorizontalLayout { width: 124px; spacing: 4px; alignment: start; KeyS { t: "Ctrl"; } KeyS { t: "Shift"; } KeyS { t: "Win"; } }
+                                        Seg { value: root.mode; picked(m) => { root.pick-style(m); } }
+                                    }
+                                    HorizontalLayout { spacing: 10px; Rectangle { width: 124px; }
+                                    Text { horizontal-stretch: 1; text: root.mode == "prompt" ? "Prompt: turns what you say into a clear prompt for AI tools." : root.mode == "genz" ? "Gen Z: lowercase, casual, short." : "Formal: polite and clear, for email and work chat."; font-size: 12px; color: T.sub; wrap: word-wrap; } }
+                                    HorizontalLayout { spacing: 10px; height: 28px;
+                                        HorizontalLayout { width: 124px; alignment: start; KeyS { t: "Esc"; } }
+                                        Text { text: "Cancel"; font-weight: 700; color: T.ink; vertical-alignment: center; }
+                                        Text { text: "nothing is pasted"; font-size: 12px; color: T.sub; vertical-alignment: center; horizontal-stretch: 1; }
+                                    }
                                 }
                             }
-                        }
-                        HorizontalLayout {
-                            spacing: 12px;
                             Card {
                                 title: "Recent"; action: "All history"; act => { root.page = 1; }
                                 if root.recent.length == 0: Text { text: "Nothing yet. Press Ctrl + Win anywhere and talk."; color: T.sub; }
-                                for r in root.recent: HorizontalLayout { spacing: 10px;
-                                    Text { text: r.when; width: 112px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                    Text { text: r.text; font-size: 13.5px; color: T.ink; overflow: elide; vertical-alignment: center; }
-                                }
-                            }
-                            Card {
-                                width: 330px;
-                                title: "Your setup";
-                                for s in root.setup: HorizontalLayout { spacing: 10px;
-                                    Text { text: s.when; width: 96px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                    Text { text: s.text; font-size: 13.5px; font-weight: 600; color: T.ink; overflow: elide; vertical-alignment: center; }
+                                for r in root.recent: HorizontalLayout { spacing: 12px; height: 24px;
+                                    Text { text: r.when; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
+                                    Text { text: r.text; font-size: 13.5px; color: T.ink; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
                                 }
                             }
                         }
@@ -335,7 +349,14 @@ slint::slint! {
                                     Text { text: g; font-weight: 700; color: root.glass == i ? #ffffff : T.ink; }
                                 }
                             }
-                            Text { text: "Light or dark follows your Windows setting."; color: T.sub; font-size: 11.5px; }
+                            Text { text: "Light or dark follows your Windows setting. The pill uses the same glass."; color: T.sub; font-size: 11.5px; }
+                        }
+                        Card {
+                            title: "Setup";
+                            for s in root.setup: HorizontalLayout { spacing: 10px; height: 24px;
+                                Text { text: s.when; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
+                                Text { text: s.text; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; }
+                            }
                         }
                     }
                     // Styles
@@ -372,7 +393,7 @@ slint::slint! {
                                     TouchArea { clicked => { inp.focus(); } }
                                     inp := TextInput { x: 12px; width: parent.width - 24px; height: parent.height; vertical-alignment: center; single-line: true;
                                         text <=> root.draft; font-size: 14px; color: T.ink; accepted => { root.add-word(); } }
-                                    if root.draft == "": Text { x: 13px; height: parent.height; vertical-alignment: center; text: "Type a word, then press Enter. For example: Convrse, Next.js"; color: T.sub; }
+                                    if root.draft == "": Text { x: 13px; height: parent.height; vertical-alignment: center; text: "Type a word and press Enter: a name, a brand, a product"; color: T.sub; }
                                 }
                                 Rectangle { width: 96px; border-radius: 9px; background: ab.has-hover ? #2559D9 : T.blue;
                                     ab := TouchArea { clicked => { root.add-word(); } }
@@ -540,6 +561,12 @@ unsafe fn hit_test(hwnd: HWND, lp: LPARAM) -> u32 {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // no Windows title bar or border: the whole window is ours to draw
+        WM_GETMINMAXINFO => {
+            let sc = ST.with(|s| s.borrow().as_ref().map(|s| s.scale).unwrap_or(1.0));
+            let mm = &mut *(lp as *mut MINMAXINFO);
+            mm.ptMinTrackSize = POINT { x: (940.0 * sc) as i32, y: (620.0 * sc) as i32 };
+            0
+        }
         WM_NCCALCSIZE if wp != 0 => {
             if IsZoomed(hwnd) != 0 {
                 let p = &mut *(lp as *mut NCCALCSIZE_PARAMS);
@@ -722,6 +749,8 @@ fn fill(app: &App) {
     app.set_days(slint::ModelRc::new(slint::VecModel::from(
         (0..7).map(|i| SharedString::from(if i == 6 { "Today" } else { WD[(today - 6 + i).rem_euclid(7) as usize] })).collect::<Vec<_>>())));
     let week: usize = per.iter().sum();
+    let short = |w: usize| if w == 0 { String::new() } else if w < 1000 { w.to_string() } else { format!("{:.1}k", w as f32 / 1000.0) };
+    app.set_bar_labels(slint::ModelRc::new(slint::VecModel::from(per.iter().map(|&w| SharedString::from(short(w))).collect::<Vec<_>>())));
     app.set_week_words(num(week).into());
     app.set_today_words(num(per[6]).into());
     // typing at about 40 words a minute versus speaking at about 150
@@ -737,7 +766,7 @@ fn fill(app: &App) {
         n => format!("{n} days ago"),
     };
     app.set_last(all.first().map(|e| e.text.replace('\n', " ")).unwrap_or_default().into());
-    app.set_recent(items(all.iter().take(3).map(|e| (when(e), e.text.replace('\n', " "))).collect()));
+    app.set_recent(items(all.iter().take(4).map(|e| (when(e), e.text.replace('\n', " "))).collect()));
     app.set_history(items(all.iter().map(|e| (when(e), e.text.clone())).collect()));
     let s = crate::util::load_json("settings.json");
     app.set_mode(s["mode"].as_str().unwrap_or("formal").into());

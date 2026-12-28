@@ -79,3 +79,10 @@ exe              about 7.3 MB
 - Glass: Windows' own Acrylic (the older trick drew black on new Windows), stays when unfocused; Clear / Light / Balanced / Frosted.
 - Dictionary words go to Deepgram (English) and to the clean-up prompt.
 - Logo: black circle with four white voice bars.
+
+## 2026-12-29 (later)
+- Home page scrolls instead of cropping; the window can't be made smaller than 940 x 620.
+- "This week" chart shows the words on each bar; the old "Clean · always on" strip is now a Shortcuts card (Ctrl+Win clean, Ctrl+Shift+Win with a Formal / Prompt / Gen Z switch, Esc cancel).
+- Setup moved to Settings. Dictionary hint uses neutral examples.
+- Pill: no timer, sits higher, its glass follows the Settings > Look choice.
+- Six new logo options drawn for the user to pick (Documents/Sondar Plans/logo options).

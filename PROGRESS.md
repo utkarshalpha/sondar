@@ -3,15 +3,15 @@
 Updated every chat. Last update: 2026-12-28.
 
 ```
-Overall   [######--------------]  30%
+Overall   [#######-------------]  35%
 ```
 
 | # | Stage | Progress | State |
 |---|-------|----------|-------|
 | 1 | Python app fixes (RAM, slow start, Hinglish, audit) | `[##########]` 100% | done |
 | 2 | Gen Z style (third mode) | `[##########]` 100% | done, commit 4a94901, not installed yet |
-| 3 | Pick the new app stack | `[########--]` 80% | recommended Rust + small native UI; waiting for your yes |
-| 4 | Rust app, slice 1: hotkey -> mic -> Deepgram -> paste | `[----------]` 0% | builds on GitHub, not on this PC (low RAM) |
+| 3 | Pick the new app stack | `[##########]` 100% | Rust + Win32, built on PC-47 in the background |
+| 4 | Rust app, slice 1: hotkey -> mic -> Deepgram -> paste | `[########--]` 80% | built: 388 KB file, 1.4 MB memory; waiting for your test (Ctrl+Alt+Space) |
 | 5 | Rust app, the rest: pill, tray, settings, modes, Hinglish, sign-in, meetings | `[----------]` 0% | after slice 1 is measured |
 | 6 | Faster paste after you stop talking | `[----------]` 0% | pipeline change, works in Python and Rust |
 | 7 | Logo + sign-in page + dashboard redesign | `[#---------]` 10% | logo tool installed; images first, you pick |
@@ -61,5 +61,6 @@ The wait after you stop is mostly network (Deepgram finishing + Groq), so stage 
 
 ## Log
 
+- 2026-12-28: Rust slice 1 built on PC-47 (388 KB, 1.4 MB idle). Fixed Python build installed (no more Urdu). Progress board now in every chat with a Project map.
 - 2026-12-28: Gen Z mode added and tested. Framework research done. LogoLoom (logo tool) installed in `Documents\Sondar Plans\logo-tools`.
 - 2026-12-17: Hinglish in English letters, old logo back (17bb703).

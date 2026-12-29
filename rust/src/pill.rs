@@ -64,11 +64,16 @@ fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     f(s)
 }
 
+/// Settings > Show words in the pill. Off: only the bars while you speak, "Writing" after.
+static WORDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 pub fn show(s: State) {
     with(|sh| {
         if matches!(s, State::Listening { .. }) {
             sh.live.clear();
             sh.offline = false;
+            // read once per dictation: Settings runs as its own window and writes the file
+            WORDS.store(crate::util::load_json("settings.json")["pill_words"].as_bool().unwrap_or(true), Ordering::Relaxed);
         }
         sh.state = s;
         sh.since = Instant::now();
@@ -395,6 +400,7 @@ fn icon_color(i: Icon) -> u32 {
 
 
 fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) -> (Vec<It>, f32, f32) {
+    let live = if WORDS.load(Ordering::Relaxed) { live } else { "" };
     // items, left padding, right padding (logical px)
     let s = |t: &str| t.to_string();
     match state {
@@ -519,7 +525,8 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
         texts.push(tx);
     }
     let (pw, ph) = if let Some((title, _)) = &card {
-        ((29.0 + 10.0 + 22.0 + 7.0) * sc + r.width(title, 1), 36.0 * sc)
+        let note = if title == "Copied" { r.width(NO_FIELD, 0) + 6.0 * sc - (r.width(title, 1) - r.width(title, 0)) } else { 0.0 };
+        ((29.0 + 10.0 + 22.0 + 7.0) * sc + r.width(title, 1) + note, 36.0 * sc)
     } else {
         ((lp + rp) * sc + widths.iter().sum::<f32>(), 32.0 * sc)
     };
@@ -555,6 +562,11 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
         // ---- copied: one small row that says so, and an X to close it
         let cy = y0 + ph / 2.0;
         text(g, &title, r.reg, r.one, RectF { x: x0 + 16.0 * sc, y: y0, w: pw, h: ph }, p.ink);
+        if title == "Copied" {
+            // why it copied: nothing to type into was in focus
+            let tx = x0 + 16.0 * sc + r.width(&title, 0) + 6.0 * sc;
+            text(g, NO_FIELD, r.reg, r.one, RectF { x: tx, y: y0, w: pw, h: ph }, p.dim);
+        }
         let d = 22.0 * sc;
         let (bx, by) = (x0 + pw - 7.0 * sc - d, cy - d / 2.0);
         let mut pen = std::ptr::null_mut();
@@ -563,6 +575,20 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
         GdipDrawLine(g, pen, mx - k, my - k, mx + k, my + k);
         GdipDrawLine(g, pen, mx - k, my + k, mx + k, my - k);
         GdipDeletePen(pen);
+        // a ring round the X empties as the card's time runs out
+        let left = (1.0 - since.elapsed().as_secs_f32() / CARD_SECS).clamp(0.0, 1.0);
+        let rr = d / 2.0 - 1.5 * sc;
+        let (ax, ay) = (mx - rr, my - rr);
+        let mut track = std::ptr::null_mut();
+        GdipCreatePen1(p.ghost, 2.0 * sc, 2, &mut track);
+        GdipDrawArc(g, track, ax, ay, rr * 2.0, rr * 2.0, 0.0, 360.0);
+        GdipDeletePen(track);
+        if left > 0.0 {
+            let mut arc = std::ptr::null_mut();
+            GdipCreatePen1(p.bars, 2.0 * sc, 2, &mut arc);
+            GdipDrawArc(g, arc, ax, ay, rr * 2.0, rr * 2.0, -90.0, 360.0 * left);
+            GdipDeletePen(arc);
+        }
         ui.buttons.push((RectF { x: bx, y: by, w: d, h: d }, Act::Close));
     } else {
         // ---- one row
@@ -577,9 +603,10 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
                 It::Bars => {
                     let lvl = ui.level;
                     for b in 0..4 {
-                        let wave = 0.55 + 0.45 * ((t * 8.5 + b as f32 * 1.25).sin()).abs();
-                        let shape = [0.6, 1.0, 0.8, 0.5][b];
-                        let h = (3.0 + 10.0 * lvl * wave * shape) * sc;
+                        // each bar dances at its own speed, so speech looks alive, not a pulsing block
+                        let wave = 0.35 + 0.65 * ((t * [11.0, 14.5, 12.5, 16.0][b] + b as f32 * 1.7).sin()).abs();
+                        let shape = [0.7, 1.0, 0.85, 0.6][b];
+                        let h = (3.0 + 17.0 * lvl * wave * shape) * sc;
                         rrect(g, x + b as f32 * 4.5 * sc, cy - h / 2.0, 2.0 * sc, h, 1.0 * sc, p.bars, 0, 0.0);
                     }
                 }
@@ -690,6 +717,7 @@ fn place(ui: &mut Ui) {
 
 /// How long the "copied" row stays before it closes by itself.
 const CARD_SECS: f32 = 6.0;
+const NO_FIELD: &str = "· no text box in focus";
 
 fn auto_hide_after(s: &State) -> Option<f32> {
     match s {
@@ -755,16 +783,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             UI.with(|u| {
                 if let Some(ui) = u.borrow_mut().as_mut() {
-                    // snappy: in over ~50 ms, out over ~80 ms
+                    // snap in over two frames (~32 ms), out over ~80 ms
                     // only move when not there yet: at rest it must stay exactly put (it used to blink 1.0 -> 0.8 -> 1.0)
                     if ui.target > ui.vis {
-                        ui.vis = (ui.vis + 0.34).min(1.0);
+                        ui.vis = (ui.vis + 0.5).min(1.0);
                     } else if ui.target < ui.vis {
                         ui.vis = (ui.vis - 0.2).max(0.0);
                     }
                     // mic level, smoothed: up fast, down slow
-                    let raw = (crate::audio::LEVEL.load(Ordering::Relaxed) as f32 / 9000.0).min(1.0).sqrt();
-                    ui.level = if raw > ui.level { ui.level * 0.4 + raw * 0.6 } else { ui.level * 0.85 + raw * 0.15 };
+                    // normal talking reaches about half to full height
+                    let raw = (crate::audio::LEVEL.load(Ordering::Relaxed) as f32 / 4000.0).min(1.0).sqrt();
+                    ui.level = if raw > ui.level { ui.level * 0.2 + raw * 0.8 } else { ui.level * 0.7 + raw * 0.3 };
                     // states that leave by themselves
                     let (st, since, serial) = with(|sh| (sh.state.clone(), sh.since, sh.serial));
                     if let Some(secs) = auto_hide_after(&st) {
@@ -787,6 +816,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         KillTimer(hwnd, 1); // a card at rest costs nothing
                     } else if !animating && ui.vis >= 1.0 {
                         SetTimer(hwnd, 1, 100, None); // only waiting to leave
+                    } else if ui.vis != ui.target {
+                        SetTimer(hwnd, 1, 16, None); // opening or closing: every frame
                     } else {
                         SetTimer(hwnd, 1, 33, None);
                     }

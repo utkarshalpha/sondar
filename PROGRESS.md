@@ -146,3 +146,8 @@ exe              about 7.3 MB
 - Pill: Segoe UI 13 (the Windows font), 32 px tall, word window about 5 words (165 px), new words shown at once. Only the last 16 words go to the pill, so long dictations no longer make it lag behind.
 - Other voices: Deepgram tells speakers apart (diarize); when one voice clearly leads (60%+ of words, 8+ words) the others are left out. Tested: a second, quieter voice saying another sentence was removed, all 29 of the main words kept.
 - Gen Z fixed: on the backup model it thought until it ran out of room and answered nothing, so plain clean-up came out. Now the backup model thinks briefly, answers are capped at 3000 tokens, and an empty answer is retried. Gen Z now always writes English like Formal and Prompt; plain Ctrl + Win keeps the language you spoke.
+- No false "Pasted": before pasting, Sondar asks Windows whether a text box has focus (caret, terminal, or UI Automation edit field). If not, the card says "Copied · no text box in focus", with a ring round the X that empties over its 6 seconds.
+- Esc cancel keeps what was heard (3+ words) in History; a 3 min 46 s dictation had been lost to Esc in another app.
+- Pill: bars move about twice as much with your voice, each at its own speed; the pill snaps in over ~30 ms.
+- Settings > Show words in the pill (on by default). Off: only the bars while speaking.
+- Start delay: Deepgram (US) is ~0.3 s each way. A kept-ready connection was tried and dropped: Deepgram closes idle ones within 5-10 s. Sondar now only looks the server up every 30 s while the PC is in use, so a press never waits on that (up to 0.5 s).

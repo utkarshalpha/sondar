@@ -171,11 +171,32 @@ fn drain(ws: &mut Ws, finals: &mut Vec<Part>, first: &mut Option<u128>, t0: Inst
     }
 }
 
+/// Runs for the life of the app: looks Deepgram up every 30 s while someone used the PC in the last 10 minutes,
+/// so a press never waits on finding the server (that cost up to 0.5 s). A ready connection was tried and dropped:
+/// Deepgram closes an idle one within 5 to 10 s.
+pub fn keep_warm() {
+    std::thread::spawn(|| loop {
+        let used = unsafe {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+            let mut li = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+            GetLastInputInfo(&mut li) != 0 && windows_sys::Win32::System::SystemInformation::GetTickCount().wrapping_sub(li.dwTime) < 600_000
+        };
+        if used {
+            use std::net::ToSocketAddrs;
+            let _ = ("api.deepgram.com", 443).to_socket_addrs();
+        }
+        std::thread::sleep(Duration::from_secs(30));
+    });
+}
+
 /// Opens one live link, ready for non-blocking use.
 fn open(key: &str, lang: &str) -> Result<Ws, String> {
-    let mut req = url(lang).into_client_request().map_err(|e| e.to_string())?;
-    req.headers_mut().insert("Authorization", format!("Token {key}").parse().map_err(|_| "bad key".to_string())?);
-    let (ws, _) = tungstenite::connect(req).map_err(|e| e.to_string())?;
+    let req = || -> Result<tungstenite::handshake::client::Request, String> {
+        let mut req = url(lang).into_client_request().map_err(|e| e.to_string())?;
+        req.headers_mut().insert("Authorization", format!("Token {key}").parse().map_err(|_| "bad key".to_string())?);
+        Ok(req)
+    };
+    let ws = tungstenite::connect(req()?).map_err(|e| e.to_string())?.0;
     if let Some(t) = tcp(&ws) {
         let _ = t.set_nodelay(true);
         let _ = t.set_nonblocking(true);
@@ -260,6 +281,14 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
     }
     if cancel.load(Ordering::SeqCst) {
         let _ = ws.close(None);
+        // Esc is pressed by mistake too (it also stops other apps): what was heard stays in History
+        let said = join(&finals, false);
+        let said = if lang == "hi" { crate::hinglish::hinglish(&said) } else { said };
+        let n = said.split_whitespace().count();
+        if n >= 3 {
+            crate::history::remember(&said);
+            log(&format!("cancelled: kept {n} words in History"));
+        }
         return None;
     }
     // stopped: send what is still queued, ask Deepgram to finish now, wait for the last words

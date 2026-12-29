@@ -101,6 +101,12 @@ fn test_clip(path: &str) {
 fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--focus-check") {
+        // for testing: after 2 s, say whether the window in front has a text box to type into
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        log(&format!("focus check: text box {}", paste::has_field()));
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--test") {
         if let Some(p) = args.get(i + 1) {
             if args.iter().any(|a| a == "--style") {
@@ -126,6 +132,7 @@ fn main() {
         tray::open_dashboard(); // first run: straight to Settings > Keys
     }
     pill::start();
+    deepgram::keep_warm();
     if open {
         tray::open_dashboard();
     }
@@ -255,7 +262,7 @@ fn finish(s: Session) {
         return;
     }
     let busy = polish::WHY.load(Ordering::Relaxed) != polish::OK;
-    if paste::can_paste() && paste::deliver(&text) {
+    if paste::can_paste() && paste::has_field() && paste::deliver(&text) {
         let note = busy.then(|| "as spoken, clean-up unavailable".to_string());
         pill::show(pill::State::Pasted { words: text.split_whitespace().count(), note, style: s.styled.then(|| styles::label(&styles::current())) });
     } else {

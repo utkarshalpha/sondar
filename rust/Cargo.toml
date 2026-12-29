@@ -33,6 +33,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Cryptography",
 ] }
 
+# only to ask Windows whether a text box has focus (UI Automation); already built for the audio library
+windows = { version = "0.62", features = ["Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Variant"] }
+
 [build-dependencies]
 winresource = "0.1"
 

@@ -163,6 +163,59 @@ pub fn can_paste() -> bool {
     }
 }
 
+/// Is a text box focused in the window in front? A blinking cursor says yes (classic apps, Chrome,
+/// Edge, Electron). Without one, UI Automation is asked what has focus: an edit field, or anything
+/// with a value you can change. If the app does not answer in time, yes: paste as before.
+pub fn has_field() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO};
+    let h = unsafe { GetForegroundWindow() };
+    if h.is_null() {
+        return false;
+    }
+    if matches!(class_of(h).as_str(), "ConsoleWindowClass" | "CASCADIA_HOSTING_WINDOW_CLASS" | "mintty" | "VirtualConsoleClass") {
+        return true; // terminals take typing anywhere
+    }
+    unsafe {
+        let mut gi: GUITHREADINFO = std::mem::zeroed();
+        gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(GetWindowThreadProcessId(h, std::ptr::null_mut()), &mut gi) != 0 && !gi.hwndCaret.is_null() {
+            return true;
+        }
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(focused_is_text());
+    });
+    match rx.recv_timeout(Duration::from_millis(300)) {
+        Ok(Some(yes)) => {
+            if !yes {
+                crate::util::log(&format!("no text box focused in {}", class_of(h)));
+            }
+            yes
+        }
+        _ => true,
+    }
+}
+
+/// What UI Automation says has focus: Some(true) for a place to type, Some(false) for none, None if it could not tell.
+fn focused_is_text() -> Option<bool> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED};
+    use windows::Win32::UI::Accessibility::*;
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let ua: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let el = ua.GetFocusedElement().ok()?;
+        let read_only = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok().and_then(|v| v.CurrentIsReadOnly().ok()).map(|b| b.as_bool());
+        if el.CurrentControlType().ok()? == UIA_EditControlTypeId {
+            return Some(read_only != Some(true));
+        }
+        if read_only == Some(false) {
+            return Some(true);
+        }
+        Some(false) // a page, a picture, a list: nowhere to type
+    }
+}
+
 /// Puts text on the clipboard (the dashboard's Copy button).
 pub fn copy(text: &str) -> bool {
     let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();

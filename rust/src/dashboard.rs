@@ -266,6 +266,7 @@ slint::slint! {
         in property <int> glass;
         callback set-glass(int);
         in property <bool> cleanup-on;
+        in property <bool> words-on;
         in property <string> groq-left;
         in-out property <int> open-row: -1;
         in property <string> version;
@@ -475,6 +476,8 @@ slint::slint! {
                             title: "How Sondar behaves";
                             Switch { label: "Clean up what I say"; what: "Ctrl + Win removes fillers and fixes mistakes. Off: your words go out exactly as heard. Styles always clean up.";
                                 on: root.cleanup-on; flipped(v) => { root.set-flag("cleanup", v); } }
+                            Switch { label: "Show words in the pill"; what: "Your words appear in the pill as you speak. Off: only the moving bars.";
+                                on: root.words-on; flipped(v) => { root.set-flag("pill_words", v); } }
                         }
                         Card {
                             title: "Look";
@@ -965,6 +968,7 @@ fn fill(app: &App) {
     show_styles(app);
     app.set_version(env!("CARGO_PKG_VERSION").into());
     app.set_cleanup_on(s["cleanup"].as_bool().unwrap_or(true));
+    app.set_words_on(s["pill_words"].as_bool().unwrap_or(true));
     app.set_groq_left(groq_left().into());
     let args: Vec<String> = std::env::args().collect();
     let bg = args.iter().position(|x| x == "--bg").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok());
@@ -1063,6 +1067,7 @@ pub fn run(measure: bool) {
             if let Some(a) = weak2.upgrade() {
                 match name.as_str() {
                     "cleanup" => a.set_cleanup_on(on),
+                    "pill_words" => a.set_words_on(on),
                     _ => {}
                 }
             }

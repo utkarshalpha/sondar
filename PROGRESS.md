@@ -151,3 +151,4 @@ exe              about 7.3 MB
 - Pill: bars move about twice as much with your voice, each at its own speed; the pill snaps in over ~30 ms.
 - Settings > Show words in the pill (on by default). Off: only the bars while speaking.
 - Start delay: Deepgram (US) is ~0.3 s each way. A kept-ready connection was tried and dropped: Deepgram closes idle ones within 5-10 s. Sondar now only looks the server up every 30 s while the PC is in use, so a press never waits on that (up to 0.5 s).
+- Internet drop: any break in the live link now sends the whole recording again at the end (a 60 s dictation had kept only its first 25 s). Recordings kept while offline go out by themselves within 20 s of the internet coming back, never while you speak, and land on the clipboard and in History.

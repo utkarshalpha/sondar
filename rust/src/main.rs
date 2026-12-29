@@ -133,6 +133,7 @@ fn main() {
     }
     pill::start();
     deepgram::keep_warm();
+    send_unsent_when_online();
     if open {
         tray::open_dashboard();
     }
@@ -296,7 +297,34 @@ fn lang() -> &'static str {
 
 /// The pill's Retry: a recording kept while offline goes out again; the text lands on the clipboard and the card.
 pub fn retry_unsent(path: &str) {
-    let Ok(b) = std::fs::read(path) else { return pill::show(pill::State::Hidden) };
+    send_unsent(path, false);
+}
+
+/// Runs for the life of the app: recordings kept while offline go out by themselves once the internet is back.
+/// Never while you are speaking; quiet when still offline.
+fn send_unsent_when_online() {
+    thread::spawn(|| loop {
+        thread::sleep(std::time::Duration::from_secs(20));
+        if hook::recording() || util::key("deepgram").is_empty() {
+            continue;
+        }
+        let Ok(dir) = std::fs::read_dir(util::home().join("unsent recordings")) else { continue };
+        let mut files: Vec<_> = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+        files.sort();
+        for f in files {
+            if hook::recording() || !send_unsent(&f.to_string_lossy(), true) {
+                break;
+            }
+        }
+    });
+}
+
+/// Sends one kept recording. Quiet: no pill when still offline (the background retry). True when it went out.
+fn send_unsent(path: &str, quiet: bool) -> bool {
+    let Ok(b) = std::fs::read(path) else {
+        if !quiet { pill::show(pill::State::Hidden); }
+        return false;
+    };
     let key = crate::util::key("deepgram");
     let lang = lang();
     match deepgram::transcribe_file(&key, lang, b.get(44..).unwrap_or(&[])) {
@@ -305,14 +333,19 @@ pub fn retry_unsent(path: &str) {
             paste::copy(&text);
             history::remember(&text);
             let _ = std::fs::remove_file(path);
-            log("unsent recording sent");
+            log(if quiet { "unsent recording sent by itself, internet back" } else { "unsent recording sent" });
             pill::show(pill::State::Card { title: "Sent and copied".into(), text });
+            true
         }
         Some(_) => {
             let _ = std::fs::remove_file(path);
-            pill::notice(pill::Icon::Warn, "Nothing heard", "", None, 4);
+            if !quiet { pill::notice(pill::Icon::Warn, "Nothing heard", "", None, 4); }
+            true
         }
-        None => pill::notice(pill::Icon::Err, "Still offline", "saved", Some(("Retry", pill::Act::Retry(path.to_string()))), 20),
+        None => {
+            if !quiet { pill::notice(pill::Icon::Err, "Still offline", "saved", Some(("Retry", pill::Act::Retry(path.to_string()))), 20); }
+            false
+        }
     }
 }
 

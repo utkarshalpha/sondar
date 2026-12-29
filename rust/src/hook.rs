@@ -31,6 +31,10 @@ pub fn set_recording(on: bool) {
     RECORDING.store(on, Ordering::SeqCst);
 }
 
+pub fn recording() -> bool {
+    RECORDING.load(Ordering::SeqCst)
+}
+
 fn send(e: Event) {
     if let Some(tx) = TX.get() {
         if let Ok(tx) = tx.lock() {

@@ -240,6 +240,9 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
                     st.chunks += 1;
                     st.bytes += chunk.len();
                     alive = send(&mut ws, Message::Binary(chunk.into()), &mut st);
+                    if !alive {
+                        log(&format!("live link broke after {:.1}s ({}); still recording, reconnecting", all.len() as f32 / 32000.0, st.last_err));
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -315,7 +318,8 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
         if st.last_err.is_empty() { String::new() } else { format!(", problem: {}", st.last_err) }
     ));
     while let Ok(c) = audio.try_recv() { all.extend_from_slice(&c); }
-    let broken = !alive || !st.last_err.is_empty();
+    // a link that broke even once may have missed words around the break: the whole recording goes out again
+    let broken = !alive || !st.last_err.is_empty() || reconnects > 0;
     Some(Outcome { text: join(&finals, true), audio: all, broken, connect_ms, first_words_ms: first })
 }
 

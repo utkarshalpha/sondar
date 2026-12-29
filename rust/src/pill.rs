@@ -124,6 +124,8 @@ extern "system" {
     fn GdipCreateBitmapFromScan0(w: i32, h: i32, stride: i32, fmt: i32, scan0: *mut u8, out: *mut P) -> i32;
     fn GdipGetImageGraphicsContext(img: P, out: *mut P) -> i32;
     fn GdipDeleteGraphics(g: P) -> i32;
+    fn GdipSetClipRect(g: P, x: f32, y: f32, w: f32, h: f32, mode: i32) -> i32;
+    fn GdipResetClip(g: P) -> i32;
     fn GdipDisposeImage(img: P) -> i32;
     fn GdipSetSmoothingMode(g: P, m: i32) -> i32;
     fn GdipSetTextRenderingHint(g: P, m: i32) -> i32;
@@ -176,7 +178,7 @@ unsafe fn graphics(img: P) -> P {
     let mut g = std::ptr::null_mut();
     GdipGetImageGraphicsContext(img, &mut g);
     GdipSetSmoothingMode(g, 4); // anti-alias
-    GdipSetTextRenderingHint(g, 4); // anti-alias, right for see-through pixels
+    GdipSetTextRenderingHint(g, 3); // anti-alias fitted to whole pixels: crisp letters on the solid pill
     GdipSetInterpolationMode(g, 7); // high quality bicubic
     GdipSetPixelOffsetMode(g, 4); // half
     g
@@ -191,7 +193,15 @@ impl Res {
             GdipCreateFont(fam, size * scale, style, 2, &mut f);
             f
         };
-        let (reg, bold, small) = (font(12.5, 0), font(12.5, 1), font(11.5, 0));
+        // Segoe UI Semibold reads clearly on the black pill; bold stays for titles
+        let mut semi = std::ptr::null_mut();
+        GdipCreateFontFamilyFromName(wide("Segoe UI Semibold").as_ptr(), std::ptr::null_mut(), &mut semi);
+        let reg = {
+            let mut f = std::ptr::null_mut();
+            GdipCreateFont(if semi.is_null() { fam } else { semi }, 13.5 * scale, 0, 2, &mut f);
+            f
+        };
+        let (bold, small) = (font(13.5, 1), font(12.0, 0));
         let mut one = std::ptr::null_mut();
         GdipCreateStringFormat(0x1000 | 0x4000 | 0x0800, 0, &mut one); // no wrap, no clip, count trailing spaces
         GdipSetStringFormatLineAlign(one, 1);
@@ -311,6 +321,8 @@ fn palette_solid() -> Pal {
     // solid ink in light and dark alike, so the desktop never shows through; Sondar blue only in the wave
     Pal { bg: 0xFF111216, edge: 0x1AFFFFFF, ink: 0xFFFFFFFF, dim: 0x8CFFFFFF, bars: 0xFF4C8DFF, ghost: 0x1FFFFFFF }
 }
+/// how wide your words may get inside the pill (logical px)
+const TICK_W: f32 = 230.0;
 const BLUE: u32 = 0xFF2F6BF0;
 const GREEN: u32 = 0xFF2BB673;
 const RED: u32 = 0xFFE5484D;
@@ -330,10 +342,10 @@ struct Ui {
     pal: Pal,
     /// what was on show, so it fades out whole instead of shrinking to a sliver
     last: Option<(State, String, bool, Instant)>,
-    /// words of the caption already scrolled away; only grows while you talk
-    cap_skip: usize,
-    /// the caption's tallest height this time; it never shrinks back while you talk
-    cap_h: f32,
+    /// how far the words have glided left, in pixels (eases towards where they should be)
+    tick_off: f32,
+    /// how the words began, to tell a new sentence from the same one growing
+    tick_head: String,
 }
 
 thread_local! {
@@ -345,6 +357,8 @@ enum It {
     Bars,
     Txt { s: String, k: u8, color: u32, maxw: f32, fade: bool, shimmer: bool },
     Tag(String),
+    /// your words inside the pill: a fixed-width window, the newest on the right, gliding left as you talk
+    Ticker { s: String, shimmer: bool },
     Ico(Icon),
     Btn(String, bool, Act),
     Gap(f32),
@@ -396,13 +410,17 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
     let s = |t: &str| t.to_string();
     match state {
         State::Listening { style } => {
-            let mut v = vec![It::Bars, It::Gap(9.0)];
-            if offline {
+            let mut v = vec![It::Bars, It::Gap(10.0)];
+            if !live.trim().is_empty() {
+                v.push(It::Ticker { s: live.trim().to_string(), shimmer: false });
+            } else if offline {
                 v.push(It::Txt { s: s("Offline. Recording, sends when you stop"), k: 0, color: p.dim, maxw: 300.0, fade: false, shimmer: false });
             } else {
-                v.push(It::Txt { s: s("Listening"), k: 0, color: p.dim, maxw: 300.0, fade: false, shimmer: false });
+                v.pop(); // no words yet: just the wave
             }
-            v.push(It::Gap(10.0));
+            if !matches!(v.last(), Some(It::Gap(_))) {
+                v.push(It::Gap(10.0));
+            }
             if let Some(st) = style {
                 v.push(It::Tag(st.clone()));
             } else if let Some(It::Gap(_)) = v.last() {
@@ -412,11 +430,18 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
             (v, 12.0, 14.0)
         }
         State::Writing { style } => {
-            let _ = live;
-            let t = s("Writing");
+            let first = if live.trim().is_empty() {
+                It::Txt { s: s("Writing"), k: 0, color: p.ink, maxw: 190.0, fade: false, shimmer: true }
+            } else {
+                It::Ticker { s: live.trim().to_string(), shimmer: true }
+            };
             if let Some(st) = style {
-                return (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: false, shimmer: true }, It::Gap(10.0), It::Tag(st.clone())], 14.0, 14.0);
+                return (vec![first, It::Gap(10.0), It::Tag(st.clone())], 14.0, 14.0);
             }
+            if matches!(first, It::Ticker { .. }) {
+                return (vec![first], 14.0, 14.0);
+            }
+            let t = s("Writing");
             (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: false, shimmer: true }], 14.0, 14.0)
         }
         State::Pasted { words, note, style } => {
@@ -494,6 +519,7 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
             It::Gap(g) => (g * sc, (String::new(), false)),
             It::Ico(_) => (7.0 * sc, (String::new(), false)),
             It::Tag(s) => (r.width(s, 0), (String::new(), false)),
+            It::Ticker { s, .. } => (r.width(s, 0).min(TICK_W * sc), (String::new(), false)),
             It::Btn(s, ..) => (r.width(s, 1) + 18.0 * sc, (String::new(), false)),
             It::Txt { s, k, maxw, fade, .. } => {
                 let (fit, cut) = if *fade { tail_fit(r, s, *k, maxw * sc) } else { (s.clone(), false) };
@@ -506,42 +532,12 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     let (pw, ph) = if let Some((title, _)) = &card {
         ((29.0 + 10.0 + 22.0 + 7.0) * sc + r.width(title, 1), 36.0 * sc)
     } else {
-        ((lp + rp) * sc + widths.iter().sum::<f32>(), 32.0 * sc)
+        ((lp + rp) * sc + widths.iter().sum::<f32>(), 34.0 * sc)
     };
-    let caption = match &state {
-        State::Listening { .. } | State::Writing { .. } if !live.trim().is_empty() => Some(live.trim().to_string()),
-        _ => None,
-    };
-    // a small subtitle: small type, narrow, tight
-    let (cw, cpx, cpy, gap) = (290.0 * sc, 11.0 * sc, 5.0 * sc, 6.0 * sc);
-    let line_h = r.wrapped_height_in("Ag", 1000.0, r.small);
-    if caption.is_none() {
-        ui.cap_skip = 0;
-        ui.cap_h = 0.0;
+    let (ww, wh) = ((pw + 2.0 * m).ceil() as i32, (ph + 2.0 * m).ceil() as i32);
+    if !items.iter().any(|it| matches!(it, It::Ticker { .. })) {
+        ui.tick_off = 0.0;
     }
-    let inner = cw - 2.0 * cpx;
-    let cap_text = caption.map(|c| {
-        // like subtitles: when a third line would start, the whole top line goes at once, and never comes back
-        let words: Vec<&str> = c.split_whitespace().collect();
-        let mut i = ui.cap_skip.min(words.len().saturating_sub(1));
-        while i + 1 < words.len() && r.wrapped_height_in(&words[i..].join(" "), inner, r.small) > line_h * 2.2 {
-            let mut k = 1;
-            while i + k < words.len() && r.wrapped_height_in(&words[i..i + k + 1].join(" "), inner, r.small) <= line_h * 1.2 {
-                k += 1;
-            }
-            i += k;
-        }
-        ui.cap_skip = i;
-        (words[i..].join(" "), i > 0)
-    });
-    let mut ch = cap_text.as_ref().map(|(t, _)| r.wrapped_height_in(t, cw - 2.0 * cpx, r.small).max(line_h) + 2.0 * cpy).unwrap_or(0.0);
-    if cap_text.is_some() {
-        ch = ch.max(ui.cap_h);
-        ui.cap_h = ch;
-    }
-    let total_w = if cap_text.is_some() { pw.max(cw) } else { pw };
-    let total_h = if cap_text.is_some() { ph + gap + ch } else { ph };
-    let (ww, wh) = ((total_w + 2.0 * m).ceil() as i32, (total_h + 2.0 * m).ceil() as i32);
 
     // ---- canvas
     let screen = GetDC(std::ptr::null_mut());
@@ -558,31 +554,6 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     let mut img = std::ptr::null_mut();
     GdipCreateBitmapFromScan0(ww, wh, ww * 4, PARGB, bits as *mut u8, &mut img);
     let g = graphics(img);
-
-    // ---- the caption: your words, above the pill
-    if let Some((ct, cut)) = &cap_text {
-        let (cx0, cy0) = (((ww as f32) - cw) / 2.0, m);
-        for i in 0..3 {
-            let f = i as f32;
-            let a = (0.035 * (1.0 - f / 3.0) * 255.0) as u32;
-            rrect(g, cx0 - f * sc, cy0 - f * 0.8 * sc + 2.0 * sc, cw + f * 2.0 * sc, ch + f * 1.6 * sc, 9.0 * sc + f * sc, a << 24, 0, 0.0);
-        }
-        rrect(g, cx0, cy0, cw, ch, 9.0 * sc, p.bg, p.edge, 1.0 * sc);
-        let rect = RectF { x: cx0 + cpx, y: cy0 + cpy, w: cw - 2.0 * cpx, h: ch };
-        let writing = matches!(state, State::Writing { .. });
-        if writing {
-            // the clean-up shine runs over your words
-            let span = cw + 160.0 * sc;
-            let off = cx0 - span + ((t * 0.9).fract() * 2.0 * span);
-            let dimc = with_alpha(p.ink, 0.5);
-            let b = gradient(off, off + span, &[(0.0, dimc), (0.4, dimc), (0.5, p.ink), (0.6, dimc), (1.0, dimc)]);
-            text_with(g, ct, r.small, r.wrap, rect, b);
-            GdipDeleteBrush(b);
-        } else {
-            let _ = cut;
-            text(g, ct, r.small, r.wrap, rect, with_alpha(p.ink, 0.88));
-        }
-    }
 
     // ---- shadow, glass, edge
     let (x0, y0) = (((ww as f32) - pw) / 2.0, (wh as f32) - m - ph);
@@ -633,6 +604,41 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
                 }
                 It::Btn(s, primary, a) => {
                     button(g, r, ui, s, *primary, a.clone(), x, cy - 12.0 * sc, sc, p);
+                }
+                It::Ticker { s, shimmer } => {
+                    // the newest word stays at the right edge; older words glide out on the left, never jump
+                    let tw = r.width(s, 0);
+                    let target = (w - tw).min(0.0);
+                    // a different sentence (a new dictation, or the cleaned-up text): start in place, no glide
+                    let head: String = s.chars().take(12).collect();
+                    if !s.starts_with(&ui.tick_head) || ui.tick_head.is_empty() {
+                        ui.tick_off = target;
+                    }
+                    ui.tick_head = head;
+                    // never leave the newest word cut off at the right: at most a few pixels behind, then glide
+                    let behind = 6.0 * sc;
+                    if ui.tick_off > target + behind {
+                        ui.tick_off = target + behind;
+                    }
+                    ui.tick_off += (target - ui.tick_off) * 0.35;
+                    if (target - ui.tick_off).abs() < 0.4 {
+                        ui.tick_off = target;
+                    }
+                    GdipSetClipRect(g, x, y0, w, ph, 0);
+                    let rect = RectF { x: x + ui.tick_off, y: y0, w: tw + 8.0 * sc, h: ph };
+                    let brush = if *shimmer {
+                        let span = w + 160.0 * sc;
+                        let off = x - span + ((t * 0.9).fract() * 2.0 * span);
+                        let dimc = with_alpha(p.ink, 0.45);
+                        gradient(off, off + span, &[(0.0, dimc), (0.4, dimc), (0.5, p.ink), (0.6, dimc), (1.0, dimc)])
+                    } else if ui.tick_off < -0.5 {
+                        gradient(x, x + w, &[(0.0, with_alpha(p.ink, 0.0)), (0.14, p.ink), (1.0, p.ink)])
+                    } else {
+                        gradient(x, x + w, &[(0.0, p.ink), (1.0, p.ink)])
+                    };
+                    text_with(g, s, r.reg, r.one, rect, brush);
+                    GdipDeleteBrush(brush);
+                    GdipResetClip(g);
                 }
                 It::Txt { k, color, shimmer, .. } => {
                     let (s, cut) = &texts[i];
@@ -890,7 +896,7 @@ pub fn start() {
             inst,
             std::ptr::null(),
         );
-        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last: None, cap_skip: 0, cap_h: 0.0 };
+        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last: None, tick_off: 0.0, tick_head: String::new() };
         place(&mut ui);
         UI.with(|u| *u.borrow_mut() = Some(ui));
         HWND_PILL.store(hwnd as isize, Ordering::SeqCst);

@@ -140,3 +140,6 @@ exe              about 7.3 MB
 - Your words now show in a fixed-width caption above the pill (last two lines, never shifts sideways); the pill keeps the wave, "Listening" and the style word in Sondar blue on the right. Fixes the flicker (the old in-pill text was trimmed and re-centred on every word). The first frame no longer shows the previous pill.
 - Flicker fixed at the root: the fade step treated "fully shown" as not done and blinked 1.0 -> 0.8 -> 1.0 every other frame. Now it holds still (measured: same darkness on 130 of 130 frames).
 - Live words: the whole sentence is sent (it used to be the last 5 words, which shifted on every word). The caption is a small subtitle (small type, 290 px), scrolls a whole line at a time and never shrinks back while you talk.
+- No caption box: your words show inside the pill again, in a fixed-width window that glides left smoothly; the newest word is never cut off; a new sentence starts in place. No "Listening" word (just the wave until you speak).
+- Pill text: Segoe UI Semibold 13.5, grid-fitted anti-alias (crisper); pill 34 px tall.
+- Paste: the target is the window in front at the moment you finish (not when you started). If letting go of Win moved focus to Start or the taskbar, focus goes back to it (AttachThreadInput + SetForegroundWindow). Finished on the desktop: the card, focus never pulled anywhere.

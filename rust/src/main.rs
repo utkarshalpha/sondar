@@ -168,7 +168,6 @@ fn main() {
 }
 
 fn begin(styled: bool) -> Result<Session, String> {
-    paste::remember(); // the box you are typing in
     let key = crate::util::key("deepgram");
     if key.is_empty() {
         return Err("no Deepgram key in Settings".into());

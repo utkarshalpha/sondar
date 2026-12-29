@@ -109,36 +109,56 @@ fn typable(h: windows_sys::Win32::Foundation::HWND) -> bool {
     !h.is_null() && !matches!(class_of(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "SondarPill" | "SondarDashboard" | "SondarTray")
 }
 
-/// Remembers the window you are typing in, so the text can go back there even if the Win key
-/// moved the focus to the taskbar in the meantime.
+/// Remembers the window in front at the moment you finish (before the keys are let go), so the text
+/// goes there even if letting go of Win moves the focus to the taskbar or Start. On the desktop or the
+/// taskbar it remembers nothing, so focus is never pulled back to an older window.
 pub fn remember() {
     let h = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    if typable(h) {
-        TARGET.store(h as isize, std::sync::atomic::Ordering::Relaxed);
+    TARGET.store(if typable(h) { h as isize } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Brings `t` to the front. Windows only lets the app the user last used do that, so join its input for a moment.
+unsafe fn bring_back(t: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
+    let fg = GetForegroundWindow();
+    let me = GetCurrentThreadId();
+    let them = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+    let joined = them != 0 && them != me && AttachThreadInput(me, them, 1) != 0;
+    SetForegroundWindow(t);
+    if joined {
+        AttachThreadInput(me, them, 0);
     }
+    std::thread::sleep(Duration::from_millis(60));
+    GetForegroundWindow() == t
 }
 
 /// Is there somewhere to type? If the focus slipped to the taskbar or the desktop, it goes back to
 /// the window you started in. Only when there is none: no, and the card shows the text instead.
 pub fn can_paste() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, SetForegroundWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
     unsafe {
         let h = GetForegroundWindow();
-        if typable(h) {
-            return true;
-        }
         let t = TARGET.load(std::sync::atomic::Ordering::Relaxed) as windows_sys::Win32::Foundation::HWND;
-        let seen = if h.is_null() { "nothing".to_string() } else { class_of(h) };
-        if !t.is_null() && IsWindow(t) != 0 {
-            wait_for_keys();
-            SetForegroundWindow(t);
-            std::thread::sleep(Duration::from_millis(120));
-            if GetForegroundWindow() == t {
-                crate::util::log(&format!("focus was on {seen}: put back on {}", class_of(t)));
+        if t.is_null() || IsWindow(t) == 0 {
+            // you finished on the desktop or the taskbar: paste only if something typable is in front now
+            if typable(h) {
                 return true;
             }
+            crate::util::log(&format!("nowhere to paste (focus on {})", if h.is_null() { "nothing".into() } else { class_of(h) }));
+            return false;
         }
-        crate::util::log(&format!("nowhere to paste (focus on {seen})"));
+        if h == t {
+            return true;
+        }
+        // the focus moved after you finished (letting go of Win opens Start or the taskbar): back to your window
+        let seen = if h.is_null() { "nothing".to_string() } else { class_of(h) };
+        wait_for_keys();
+        if bring_back(t) {
+            crate::util::log(&format!("focus was on {seen}: put back on {}", class_of(t)));
+            return true;
+        }
+        crate::util::log(&format!("could not put focus back from {seen}: showed the card"));
         false
     }
 }

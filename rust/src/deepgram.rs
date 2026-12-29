@@ -196,7 +196,17 @@ fn open(key: &str, lang: &str) -> Result<Ws, String> {
         req.headers_mut().insert("Authorization", format!("Token {key}").parse().map_err(|_| "bad key".to_string())?);
         Ok(req)
     };
-    let ws = tungstenite::connect(req()?).map_err(|e| e.to_string())?.0;
+    // never wait forever on a silent network: 5 s to reach Deepgram, 8 s for the handshake
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<_> = ("api.deepgram.com", 443).to_socket_addrs().map_err(|e| e.to_string())?.collect();
+    let sock = addrs.iter().find_map(|a| TcpStream::connect_timeout(a, Duration::from_secs(5)).ok()).ok_or("could not reach Deepgram")?;
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = sock.set_write_timeout(Some(Duration::from_secs(8)));
+    let ws = tungstenite::client_tls(req()?, sock).map_err(|e| e.to_string())?.0;
+    if let Some(t) = tcp(&ws) {
+        let _ = t.set_read_timeout(None);
+        let _ = t.set_write_timeout(None);
+    }
     if let Some(t) = tcp(&ws) {
         let _ = t.set_nodelay(true);
         let _ = t.set_nonblocking(true);

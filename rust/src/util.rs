@@ -109,10 +109,19 @@ pub fn log(msg: &str) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let path = home().join("native-log.txt");
+    // never grows past about 1 MB: the older half goes
+    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
+        if let Ok(t) = std::fs::read_to_string(&path) {
+            let cut = t.len() / 2;
+            let cut = t[cut..].find('\n').map(|i| cut + i + 1).unwrap_or(cut);
+            let _ = std::fs::write(&path, &t[cut..]);
+        }
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(home().join("native-log.txt"))
+        .open(&path)
     {
         let _ = writeln!(f, "{now} {msg}");
     }

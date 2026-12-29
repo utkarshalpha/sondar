@@ -142,7 +142,7 @@ pub fn cleanup(text: &str, lang: &str) -> String {
     plain
 }
 
-/// Ctrl+Shift+Win: written in your style ("formal", "prompt", "genz" or one of yours, "u:<name>"). Any problem: Clean instead, never nothing.
+/// Ctrl+Shift+Win: written in your style ("formal", "prompt" or one of yours, "u:<name>"). Any problem: Clean instead, never nothing.
 pub fn rewrite(text: &str, lang: &str, mode: &str) -> String {
     set_why(OK);
     let mine = mode.strip_prefix("u:").and_then(|n| crate::styles::mine().into_iter().find(|(x, _)| x == n)).map(|(_, r)| r);
@@ -153,7 +153,6 @@ pub fn rewrite(text: &str, lang: &str, mode: &str) -> String {
     let custom_base;
     let (base, mut times, extra) = match mode {
         "prompt" => (crate::styles::PROMPT, 3.0, 400.0),
-        "genz" => (crate::styles::GENZ, 2.0, 120.0),
         _ if mine.is_some() => {
             let rules: String = mine.unwrap_or_default().chars().take(600).collect();
             custom_base = format!("{}\n<style>{}</style>", crate::styles::CUSTOM, rules.replace('<', "(").replace('>', ")"));

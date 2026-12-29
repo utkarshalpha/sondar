@@ -152,3 +152,4 @@ exe              about 7.3 MB
 - Settings > Show words in the pill (on by default). Off: only the bars while speaking.
 - Start delay: Deepgram (US) is ~0.3 s each way. A kept-ready connection was tried and dropped: Deepgram closes idle ones within 5-10 s. Sondar now only looks the server up every 30 s while the PC is in use, so a press never waits on that (up to 0.5 s).
 - Internet drop: any break in the live link now sends the whole recording again at the end (a 60 s dictation had kept only its first 25 s). Recordings kept while offline go out by themselves within 20 s of the internet coming back, never while you speak, and land on the clipboard and in History.
+- Gen Z style removed (Formal and Prompt stay; anyone on Gen Z falls back to Formal). Log capped at about 1 MB. Opening the live link waits at most 5 s to reach Deepgram and 8 s for the handshake.

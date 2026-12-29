@@ -539,10 +539,6 @@ slint::slint! {
                                     what: "For AI agents. A clear task they get right the first time.";
                                     said: "login pe error aa raha hai, shayad token expire ho raha hai, abhi code mat badlo";
                                     wrote: "Signing in shows an error. I suspect the token is expiring. Investigate and tell me what you find, and don't change any code yet."; }
-                                StyleRow { name: "Gen Z"; on: root.mode == "genz"; clicked => { root.pick-style("genz"); }
-                                    what: "For friends. Lowercase, short forms, the right emoji.";
-                                    said: "hey are you coming to the gym tomorrow at 7, let me know";
-                                    wrote: "u coming to the gym tmrw at 7? lmk 💪"; }
                                 for st in root.my-styles: StyleRow { name: st.name; what: st.rules; on: root.mode == "u:" + st.name; clicked => { root.pick-style("u:" + st.name); }
                                     HorizontalLayout { padding-left: 28px; spacing: 6px; alignment: start;
                                         Btn { label: "Edit"; clicked => { root.d-name = st.name; root.d-rules = st.rules; root.editing = st.name; root.making = true; } }
@@ -1098,7 +1094,7 @@ pub fn run(measure: bool) {
             let rules: String = a.get_d_rules().trim().chars().take(600).collect();
             let old = a.get_editing().to_string();
             let mut list = crate::styles::mine();
-            let taken = ["formal", "prompt", "gen z", "clean"].contains(&name.to_lowercase().as_str())
+            let taken = ["formal", "prompt", "clean"].contains(&name.to_lowercase().as_str())
                 || list.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name) && !n.eq_ignore_ascii_case(&old));
             let err = if name.is_empty() { "Give it a name." } else if rules.is_empty() { "Say how it should sound." }
                 else if taken { "That name is already used." } else if old.is_empty() && list.len() >= 6 { "You can keep up to 6 styles." } else { "" };

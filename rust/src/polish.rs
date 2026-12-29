@@ -56,10 +56,13 @@ fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str, secs: u64
 /// The Dictionary words, as a line for the prompts.
 fn words_note() -> String {
     let w = crate::util::words();
+    let names = "\n\nSpeech-to-text often spells well-known names by sound. Write tools, products and tech terms with their real spelling \
+(\"Cubanities\" is Kubernetes, \"Zenkins\" is Jenkins, \"Argo CD\", \"LRU cache\", \"JavaScript\").";
     if w.is_empty() {
-        return String::new();
+        return names.into();
     }
-    format!("\n\nThe speaker's own words. When one of these was said (even if heard slightly differently), spell it exactly like this: {}.", w.join(", "))
+    format!("{names}\n\nThe speaker's own words. When one of these was said (even if heard slightly differently), use it. \
+If a word in this list is itself a misspelling of a well-known name, write the real name: {}.", w.join(", "))
 }
 
 /// The last clean-up could not reach Groq (busy, limit, offline): the words went out as spoken.

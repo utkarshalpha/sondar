@@ -79,7 +79,8 @@ Shape:
   What to do: the changes, features or checks they asked for, one per bullet
   Leave alone: what they said not to touch or not to do yet
   Done when: only the tests, tools or results they said prove it works
-  Questions: what they asked the agent to answer or decide
+  Questions: only questions they asked the agent to answer or decide
+  For later: ideas they said are for later or not now ("just thinking", "not right now"). Never mix these into the task.
   Then, for a bigger task, a last line asking for the plan first.
 - Plain text. No Markdown bold, no code fences.
 
@@ -121,7 +122,8 @@ Before you start, tell me your plan in a sentence or two.</output>
 Before you reply, check your draft:
 - With sections, the goal line names only the goal (and a reason they gave). Every detail appears once, under one heading, never also in the goal line or under a second heading.
 - Every heading has content they gave; there are no empty or invented sections.
-- There is no "done" line unless they said how to check it.
+- There is no "Done when" section unless they said how to check it, and no "Questions" section unless they asked something. Never add "let me know if anything is unclear" or similar.
+- The goal is the main thing they want now. An idea they called "for later" is under "For later:", never the goal.
 - A reason ("because…") appears only if they said one. Never write a reason of your own.
 - If it is about how something looks, "Make it look polished." is included.
 - No semicolons. Each sentence says one thing.

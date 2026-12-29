@@ -170,3 +170,6 @@ exe              about 7.3 MB
 - Clean-up that drops or adds a lot is not used: then the words are pasted as spoken, and the pill says why.
 - Deepgram is told with every request not to keep the audio for training (mip_opt_out).
 - Tested with 13 cases at once: normal, in a style, silence of 35 s, two voices, link cut, internet back late, no internet, wrong Deepgram key, wrong Groq key, no key, no microphone, microphone pulled out, closed in the middle. Nothing was lost in any of them.
+- Shortcut rewritten. Ctrl + Win counts only when no other key comes with it, so Windows' own shortcuts (Ctrl + Win + an arrow, D, F4) no longer switch the microphone on. Shift counts at any moment of either press. Esc is Sondar's only while it records, and only alone: Ctrl + Shift + Esc still opens Task Manager.
+- Locking the PC or putting it to sleep ends the recording. The words wait in the pill, with a Copy button, until you are back. The screen stays on while you speak.
+- Tray icon and its menu are sharp at every screen scaling, and the icon comes back when Windows starts slowly or its taskbar restarts.

@@ -54,6 +54,7 @@ pub fn ended(why: Ended, text: String) -> Msg {
         Ended::MicLost => say("The microphone stopped", "").problem(),
         Ended::Quiet => say("Stopped, nobody was speaking", ""),
         Ended::TooLong => say("Stopped after an hour", ""),
+        Ended::Away => say("Stopped while you were away", ""),
     };
     if text.is_empty() { m.stay(6.0) } else { m.button("Copy", Act::Copy(text)).stay(12.0) }
 }
@@ -129,6 +130,7 @@ pub fn all() -> Vec<Msg> {
         ended(Ended::Quiet, words()),
         ended(Ended::Quiet, String::new()),
         ended(Ended::TooLong, words()),
+        ended(Ended::Away, words()),
         nothing_heard(true),
         nothing_heard(false),
         cancelled(""),

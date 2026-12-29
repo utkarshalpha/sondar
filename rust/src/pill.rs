@@ -99,8 +99,10 @@ struct Shared {
     trouble: Option<&'static str>,
     /// counts the recordings: a late word of the last one must never show up in the next
     turn: u64,
-    /// messages that wait until you have finished speaking
+    /// messages that wait until you have finished speaking, or are back
     next: Vec<Msg>,
+    /// the PC is locked or asleep: nobody would see a message
+    away: bool,
     since: Instant,
     serial: u64,
 }
@@ -109,7 +111,11 @@ impl Shared {
     /// Hidden means: the next message that waits, if there is one.
     fn set(&mut self, s: State) {
         self.state = match s {
-            State::Hidden if !self.next.is_empty() => State::Say(self.next.remove(0)),
+            State::Say(m) if self.away => {
+                self.next.extend(m.closable().then_some(m));
+                State::Hidden
+            }
+            State::Hidden if !self.next.is_empty() && !self.away => State::Say(self.next.remove(0)),
             s => s,
         };
         self.since = Instant::now();
@@ -128,7 +134,7 @@ const WM_PILL: u32 = WM_APP + 10;
 
 fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let s = g.get_or_insert_with(|| Shared { state: State::Hidden, live: String::new(), trouble: None, turn: 0, next: Vec::new(), since: Instant::now(), serial: 0 });
+    let s = g.get_or_insert_with(|| Shared { state: State::Hidden, live: String::new(), trouble: None, turn: 0, next: Vec::new(), away: false, since: Instant::now(), serial: 0 });
     f(s)
 }
 
@@ -158,6 +164,30 @@ pub fn show(s: State) -> u64 {
 /// The words heard so far (the pill redraws them on its next frame).
 pub fn live(turn: u64, t: &str) {
     with(|sh| if sh.turn == turn { sh.live = t.to_string() });
+}
+
+/// Shift came a moment after the other two keys: the name of your style appears.
+pub fn style(turn: u64, name: String) {
+    with(|sh| match &mut sh.state {
+        State::Listening { style } if sh.turn == turn => *style = Some(name),
+        _ => {}
+    });
+}
+
+/// The recording is taken back without a word. The one before it may still be being written.
+pub fn undo() {
+    show(if crate::writer::pending() > 0 { State::Writing { style: None } } else { State::Hidden });
+}
+
+/// The PC is locked or asleep: what there is to say waits until you are back.
+pub fn away(yes: bool) {
+    let now = with(|sh| {
+        sh.away = yes;
+        sh.state.clone()
+    });
+    if matches!(now, State::Hidden | State::Say(_)) {
+        show(now); // a message goes back in line, or the first one in line comes out
+    }
 }
 
 /// The live link is down (why, in a few words) or back: the pill says so, recording goes on either way.
@@ -951,6 +981,14 @@ mod tests {
         show(State::Hidden);
         assert_eq!(said(), "No internet | saved");
         assert!(message_open());
+        // the PC is locked: the message is still there when you are back, for as long as it always stays
+        away(true);
+        assert_eq!((said().as_str(), message_open()), ("hidden\nthen: No internet | saved", false));
+        say("Copied", "").stay(6.0).show();
+        say("Pasted", "").show(); // not worth waiting for
+        away(false);
+        assert_eq!((said().as_str(), message_open()), ("No internet | saved\nthen: Copied | ", true));
+        close_message();
         close_message();
         assert_eq!((said().as_str(), message_open()), ("hidden", false));
     }

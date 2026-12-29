@@ -1,7 +1,12 @@
 //! The tray icon of the background part: plain Windows calls only, no drawing library, so it costs almost nothing.
 //! Click: open the dashboard (a separate small process that frees all its memory when closed). Right-click: menu.
+//! Its hidden window is also where Windows says that the PC gets locked or goes to sleep.
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
+use windows_sys::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -41,7 +46,9 @@ pub fn open_dashboard() {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).args(["--dashboard", "--bg", &std::process::id().to_string()]).spawn();
+        if let Ok(new) = std::process::Command::new(exe).args(["--dashboard", "--bg", &std::process::id().to_string()]).spawn() {
+            unsafe { AllowSetForegroundWindow(new.id()) }; // you clicked here, so it may come to the front
+        }
     }
 }
 
@@ -55,7 +62,13 @@ unsafe fn add(hwnd: HWND) {
     n.hIcon = icon(GetSystemMetrics(SM_CXSMICON));
     let tip = wide("Sondar: press Ctrl + Win to talk");
     n.szTip[..tip.len()].copy_from_slice(&tip);
-    Shell_NotifyIconW(NIM_ADD, &n);
+    // right after sign-in the taskbar can be too busy to take it: once more in 3 s
+    if Shell_NotifyIconW(NIM_ADD, &n) != 0 || Shell_NotifyIconW(NIM_MODIFY, &n) != 0 {
+        KillTimer(hwnd, 1);
+    } else {
+        SetTimer(hwnd, 1, 3000, None);
+    }
+    DestroyIcon(n.hIcon); // the taskbar has its own copy
 }
 
 unsafe fn remove(hwnd: HWND) {
@@ -77,6 +90,7 @@ unsafe fn menu(hwnd: HWND) {
     GetCursorPos(&mut p);
     SetForegroundWindow(hwnd);
     let pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, p.x, p.y, 0, hwnd, std::ptr::null());
+    PostMessageW(hwnd, WM_NULL, 0, 0); // Windows' own advice: else the next click outside does not close the menu
     DestroyMenu(m);
     match pick {
         1 => open_dashboard(),
@@ -88,7 +102,34 @@ unsafe fn menu(hwnd: HWND) {
     }
 }
 
+const LOCKED: u8 = 1;
+const ASLEEP: u8 = 2;
+static AWAY: AtomicU8 = AtomicU8::new(0);
+
+/// A microphone that goes on listening in an empty room helps nobody: the recording ends, and the pill keeps what it has
+/// to say until you are back.
+fn away(why: u8, yes: bool) {
+    let before = if yes { AWAY.fetch_or(why, Ordering::SeqCst) } else { AWAY.fetch_and(!why, Ordering::SeqCst) };
+    let now = if yes { before | why } else { before & !why };
+    if before == 0 && now != 0 {
+        crate::pill::away(true);
+        crate::hook::send(crate::Event::Away);
+    } else if before != 0 && now == 0 {
+        crate::hook::again();
+        crate::pill::away(false);
+    }
+}
+
 unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match (msg, wp as u32) {
+        // locked, or you switched to another account; unlocked, or switched back
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK | WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT) => away(LOCKED, true),
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK | WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT) => away(LOCKED, false),
+        (WM_POWERBROADCAST, PBT_APMSUSPEND) => away(ASLEEP, true),
+        (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => away(ASLEEP, false),
+        (WM_TIMER, 1) => add(hwnd),
+        _ => {}
+    }
     if msg == WM_TRAY {
         match (lp & 0xffff) as u32 {
             WM_LBUTTONUP => open_dashboard(),
@@ -111,6 +152,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 /// Starts the tray on its own small thread.
 pub fn start() {
     std::thread::spawn(|| unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); // a sharp icon and menu
         let inst = GetModuleHandleW(std::ptr::null());
         let cls = wide(CLASS);
         let wc = WNDCLASSW { lpfnWndProc: Some(proc_), hInstance: inst, lpszClassName: cls.as_ptr(), ..std::mem::zeroed() };
@@ -118,6 +160,7 @@ pub fn start() {
         TASKBAR_CREATED = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         let hwnd = CreateWindowExW(0, cls.as_ptr(), cls.as_ptr(), 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
         add(hwnd);
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

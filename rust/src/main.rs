@@ -33,10 +33,20 @@ use writer::{Job, To, Writer};
 
 pub enum Event {
     /// true: Ctrl+Shift+Win, written in your style; false: Ctrl+Win, Clean
-    Toggle(bool),
+    Start(bool),
+    /// Shift came a moment later: in your style after all
+    Style,
+    /// the keys were another program's shortcut: as if nothing had happened
+    Undo,
+    /// true: with Shift, in your style
+    Finish(bool, To),
     Cancel,
+    /// close the message the pill shows
+    Close,
     /// this recording stopped by itself
     Ended(u64, deepgram::Ended),
+    /// the PC is locked or going to sleep
+    Away,
     Quit,
 }
 
@@ -84,54 +94,67 @@ fn main() {
     let (tx, rx) = mpsc::channel::<Event>();
     hook::start(tx.clone());
     tray::start();
-    if util::key("deepgram").is_empty() {
-        tray::open_dashboard(); // first run: straight to Settings > Keys
-    }
     pill::start();
     deepgram::keep_warm();
     tape::recover();
     writer::send_saved_ones();
-    if has("--open") {
-        tray::open_dashboard();
+    if has("--open") || util::key("deepgram").is_empty() {
+        tray::open_dashboard(); // the first time: straight to Settings > Keys
     }
     log(&format!("Sondar {} started, {} MB", env!("CARGO_PKG_VERSION"), memory_mb()));
-    run(rx, tx, || To::Window(paste::target()));
+    run(rx, tx);
 }
 
 /// The life of the app: one recording at a time, and whatever became of it goes to the writer.
-/// `place`: where the words go, asked at the moment you finish.
-fn run(events: Receiver<Event>, tx: Sender<Event>, place: impl Fn() -> To) {
+fn run(events: Receiver<Event>, tx: Sender<Event>) {
     let writer = Writer::start();
     let mut session: Option<Session> = None;
+    let restyle = |s: &mut Session| {
+        let style = s.style.get_or_insert_with(styles::current);
+        pill::style(s.turn, styles::label(style));
+    };
     for ev in events {
         match (ev, session.take()) {
-            (Event::Toggle(styled), None) => match begin(styled, &tx) {
+            (Event::Start(styled), None) => match begin(styled, &tx) {
                 Ok(s) => session = Some(s),
                 Err(m) => {
+                    hook::idle();
                     util::sound("error");
                     m.show();
                 }
             },
-            // Shift held when starting or when finishing: written in your style
-            (Event::Toggle(styled), Some(mut s)) => {
-                if styled && s.style.is_none() {
-                    s.style = Some(styles::current());
-                    log("style asked for at the finish");
+            (Event::Start(_), Some(s)) => {
+                hook::idle(); // it was on after all
+                finish(s, To::Window(paste::target()), &writer);
+            }
+            (Event::Style, Some(mut s)) => {
+                restyle(&mut s);
+                session = Some(s);
+            }
+            (Event::Finish(styled, to), Some(mut s)) => {
+                if styled {
+                    restyle(&mut s);
                 }
-                finish(s, place(), &writer);
+                finish(s, to, &writer);
             }
-            (Event::Ended(turn, why), Some(s)) if s.turn == turn => {
-                log(&format!("stopped by itself: {why:?}"));
-                finish(s, To::Pill(why), &writer);
+            (Event::Undo, Some(s)) => {
+                log("another program's shortcut: taken back");
+                s.ctl.set(CANCEL);
+                pill::undo();
+                microphone_off(s.mic);
             }
-            (Event::Ended(..), s) => session = s, // it was already finished
             (Event::Cancel, Some(s)) => {
                 util::sound("cancel");
                 s.ctl.set(CANCEL);
                 messages::cancelled("").show();
                 microphone_off(s.mic);
             }
-            (Event::Cancel, None) => pill::close_message(),
+            (Event::Ended(turn, why), Some(s)) if s.turn == turn => stopped(s, why, &writer),
+            (Event::Away, Some(s)) => stopped(s, deepgram::Ended::Away, &writer),
+            (Event::Close, s) => {
+                pill::close_message();
+                session = s;
+            }
             (Event::Quit, s) => {
                 if let Some(s) = s {
                     s.ctl.set(CANCEL);
@@ -144,9 +167,16 @@ fn run(events: Receiver<Event>, tx: Sender<Event>, place: impl Fn() -> To) {
                 log("quit");
                 std::process::exit(0);
             }
+            (_, s) => session = s, // for a recording that is already finished
         }
-        hook::set_recording(session.is_some());
     }
+}
+
+/// The recording stopped by itself.
+fn stopped(s: Session, why: deepgram::Ended, writer: &Writer) {
+    log(&format!("stopped by itself: {why:?}"));
+    hook::idle();
+    finish(s, To::Pill(why), writer);
 }
 
 /// Starts a recording, or says why not.
@@ -208,7 +238,11 @@ fn lang() -> &'static str {
 
 /// `--test <wav> [--style]`: the clip takes the microphone's place and goes the whole way a dictation goes, at speaking
 /// speed; the text and what the pill says end up in native-test-out.txt. `--test saved`: sends the recordings that wait.
+/// SONDAR_TEST_DO="away 5" (or style, undo, cancel): that happens after so many seconds.
 fn test(what: &str, styled: bool) {
+    if std::env::var_os("SONDAR_HOME").is_none() {
+        return; // a test must never touch your own settings, History and recordings
+    }
     let out = util::home().join("native-test-out.txt");
     let _ = std::fs::remove_file(&out);
     tape::recover();
@@ -219,16 +253,29 @@ fn test(what: &str, styled: bool) {
     }
     std::env::set_var("SONDAR_TEST_MIC", what);
     let (tx, rx) = mpsc::channel::<Event>();
-    let (keys, place) = (tx.clone(), out.clone());
-    thread::spawn(move || run(rx, tx, move || To::File(place.clone())));
-    let _ = keys.send(Event::Toggle(styled));
+    let (keys, later) = (tx.clone(), tx.clone());
+    thread::spawn(move || run(rx, tx));
+    let _ = keys.send(Event::Start(styled));
+    let what = std::env::var("SONDAR_TEST_DO").unwrap_or_default();
+    if let Some((what, secs)) = what.split_once(' ') {
+        let (what, secs) = (what.to_string(), secs.parse().unwrap_or(0.0));
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs_f32(secs));
+            let _ = later.send(match what.as_str() {
+                "away" => Event::Away,
+                "style" => Event::Style,
+                "undo" => Event::Undo,
+                _ => Event::Cancel,
+            });
+        });
+    }
     let busy = || writer::pending() > 0 || matches!(pill::said().as_str(), "listening" | "writing");
     thread::sleep(Duration::from_millis(300));
     while busy() && !audio::clip::OVER.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(20)); // you are speaking
     }
     if pill::said() == "listening" {
-        let _ = keys.send(Event::Toggle(false));
+        let _ = keys.send(Event::Finish(false, To::File(out.clone())));
         thread::sleep(Duration::from_millis(300));
     }
     while busy() {

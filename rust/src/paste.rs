@@ -98,8 +98,8 @@ pub fn copy(text: &str) -> bool {
 
 // ------------------------------------------------------------------ where to
 
-/// The window you were in when you finished.
-#[derive(Clone, Copy)]
+/// The window you were in when you finished. 0: none.
+#[derive(Clone, Copy, Default)]
 pub struct Target(isize);
 
 pub enum Put {

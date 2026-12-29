@@ -17,6 +17,7 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{HandshakeError, Message, WebSocket};
+use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 
 use crate::tape::{Tape, BYTES_PER_SECOND};
 use crate::util::log;
@@ -499,8 +500,6 @@ fn say(ws: &mut Ws, m: Message) -> Result<bool, Broken> {
 pub struct Ctl(AtomicU8);
 pub const FINISH: u8 = 1;
 pub const CANCEL: u8 = 2;
-/// it was never meant: the keys were another program's shortcut
-pub const UNDO: u8 = 3;
 
 impl Ctl {
     pub fn set(&self, what: u8) {
@@ -520,6 +519,8 @@ pub enum Ended {
     Quiet,
     /// an hour
     TooLong,
+    /// the PC was locked or went to sleep
+    Away,
 }
 
 pub struct Heard {
@@ -534,6 +535,8 @@ pub struct Heard {
 /// Records and listens until you finish. `turn`: the pill's number for this recording. None: nothing to write (cancelled,
 /// or a tap by mistake).
 pub fn listen(key: &str, mut tape: Tape, sound: Receiver<Vec<u8>>, ctl: &Ctl, turn: u64, t0: Instant, ended: impl Fn(Ended)) -> Option<Heard> {
+    // you touch no key while you speak: the screen must not go dark and lock on you (it ends with this thread)
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
     let mut link = Link::new(key, tape.lang, turn, t0);
     let mut last_sound = Instant::now();
     while ctl.get() == 0 {
@@ -566,16 +569,9 @@ pub fn listen(key: &str, mut tape: Tape, sound: Receiver<Vec<u8>>, ctl: &Ctl, tu
             break;
         }
     }
-    match ctl.get() {
-        UNDO => {
-            tape.discard();
-            return None;
-        }
-        CANCEL => {
-            cancelled(tape, &link);
-            return None;
-        }
-        _ => {}
+    if ctl.get() == CANCEL {
+        cancelled(tape, &link);
+        return None;
     }
     // the microphone is closing: the last bit it heard still counts
     let until = Instant::now() + Duration::from_millis(400);
@@ -615,8 +611,8 @@ pub fn listen(key: &str, mut tape: Tape, sound: Receiver<Vec<u8>>, ctl: &Ctl, tu
     Some(Heard { complete: link.confirmed() + TAIL >= tape.len(), tape, words, connect_ms: link.connect_ms, first_ms: link.first_ms })
 }
 
-/// Esc. It is pressed by mistake too (it also stops other programs), so what was heard stays in History, and a longer
-/// recording made without internet is kept.
+/// Esc, or the keys turned out to be another program's shortcut. Both happen by mistake too (Esc also stops other
+/// programs), so what was heard stays in History, and a longer recording made without internet is kept.
 fn cancelled(tape: Tape, link: &Link) {
     let said = format!("{} {}", join(&link.parts, link.voice()).text, link.guess);
     let kept = if said.split_whitespace().count() >= 3 {

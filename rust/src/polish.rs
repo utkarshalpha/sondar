@@ -39,6 +39,12 @@ fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str, secs: u64
         .send_string(&body.to_string());
     match r {
         Ok(resp) => {
+            // what is left of today's free uses, for Settings > Usage (no extra request needed)
+            if let (Some(left), Some(limit)) = (resp.header("x-ratelimit-remaining-requests"), resp.header("x-ratelimit-limit-requests")) {
+                let u = serde_json::json!({"model": model, "left": left.parse::<i64>().unwrap_or(-1), "limit": limit.parse::<i64>().unwrap_or(-1),
+                    "at": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)});
+                let _ = std::fs::write(crate::util::home().join("groq-usage.json"), u.to_string());
+            }
             let v: serde_json::Value = resp.into_string().ok().and_then(|s| serde_json::from_str(&s).ok()).ok_or(0u16)?;
             let out = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
             let out = out.trim_start_matches("<dictation>").trim_end_matches("</dictation>").trim().to_string();
@@ -65,15 +71,32 @@ fn words_note() -> String {
 If a word in this list is itself a misspelling of a well-known name, write the real name: {}.", w.join(", "))
 }
 
-/// The last clean-up could not reach Groq (busy, limit, offline): the words went out as spoken.
-pub static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How the last clean-up went: OK, NO_ANSWER (busy or offline), KEY (refused), LIMIT (both models full).
+/// Anything but OK means the words went out as spoken.
+pub static WHY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub const OK: u8 = 0;
+pub const NO_ANSWER: u8 = 1;
+pub const KEY: u8 = 2;
+pub const LIMIT: u8 = 3;
+/// The main model was full today and the backup model did the work.
+pub static ON_BACKUP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn set_why(w: u8) {
+    WHY.store(w, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Clean-up can be turned off in Settings: then your words go out exactly as heard.
+pub fn cleanup_on() -> bool {
+    crate::util::load_json("settings.json")["cleanup"].as_bool().unwrap_or(true)
+}
 
 pub fn cleanup(text: &str, lang: &str) -> String {
-    BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
+    set_why(OK);
+    ON_BACKUP.store(false, std::sync::atomic::Ordering::Relaxed);
     let roman = lang == "hi";
     let plain = if roman { hinglish(text) } else { text.to_string() };
     let key = crate::util::key("groq");
-    if key.is_empty() || plain.split_whitespace().count() <= 2 {
+    if key.is_empty() || plain.split_whitespace().count() <= 2 || !cleanup_on() {
         return plain;
     }
     let (prompt, effort) = match lang {
@@ -86,23 +109,38 @@ pub fn cleanup(text: &str, lang: &str) -> String {
     for model in MODELS {
         match ask(&key, model, &prompt, &plain, effort, 8) {
             Ok(out) if !out.is_empty() && (out.chars().count() as f64) < plain.chars().count() as f64 * room + 20.0 => {
+                set_why(OK);
                 return if roman { hinglish(&out) } else { out };
             }
             Ok(out) => {
                 log(&format!("polish rejected: {}", out.chars().take(200).collect::<String>()));
                 break;
             }
-            Err(429) => log(&format!("groq limit reached on {model}")),
-            Err(_) => break,
+            Err(429) => {
+                log(&format!("groq limit reached on {model}"));
+                ON_BACKUP.store(true, std::sync::atomic::Ordering::Relaxed);
+                set_why(LIMIT);
+                continue;
+            }
+            Err(401..=403) => {
+                set_why(KEY);
+                break;
+            }
+            Err(_) => {
+                set_why(NO_ANSWER);
+                break;
+            }
         }
     }
-    BUSY.store(true, std::sync::atomic::Ordering::Relaxed);
+    if WHY.load(std::sync::atomic::Ordering::Relaxed) == OK {
+        set_why(NO_ANSWER); // rejected answer
+    }
     plain
 }
 
 /// Ctrl+Shift+Win: written in your style ("formal", "prompt", "genz" or one of yours, "u:<name>"). Any problem: Clean instead, never nothing.
 pub fn rewrite(text: &str, lang: &str, mode: &str) -> String {
-    BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
+    set_why(OK);
     let mine = mode.strip_prefix("u:").and_then(|n| crate::styles::mine().into_iter().find(|(x, _)| x == n)).map(|(_, r)| r);
     if mode.starts_with("u:") && mine.is_none() {
         return cleanup(text, lang); // the style was removed: Clean
@@ -138,7 +176,11 @@ pub fn rewrite(text: &str, lang: &str, mode: &str) -> String {
                 log(&format!("{mode} rejected: {}", out.chars().take(200).collect::<String>()));
                 break;
             }
-            Err(429) => log(&format!("groq limit reached on {model}")),
+            Err(429) => {
+                log(&format!("groq limit reached on {model}"));
+                ON_BACKUP.store(true, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             Err(_) => break,
         }
     }

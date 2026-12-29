@@ -22,6 +22,16 @@ pub enum Icon {
     Ok,
     Warn,
     Err,
+    Check,
+    Copied,
+    Talk,
+    Mic,
+    MicOff,
+    Key,
+    KeyWarn,
+    NoWifi,
+    Cloud,
+    Gauge,
 }
 
 #[derive(Clone)]
@@ -32,6 +42,10 @@ pub enum Act {
     Retry(String),
     CopyAgain(String),
     Close,
+    /// the resting bar or the listening pill was clicked: start or finish, like Ctrl + Win
+    Talk,
+    /// opens Settings > Keys
+    Keys,
 }
 
 #[derive(Clone)]
@@ -49,6 +63,9 @@ struct Shared {
     state: State,
     live: String,
     offline: bool,
+    lost: bool,
+    hover: bool,
+    hint_until: Option<Instant>,
     since: Instant,
     serial: u64,
 }
@@ -59,7 +76,7 @@ const WM_PILL: u32 = WM_APP + 10;
 
 fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let s = g.get_or_insert_with(|| Shared { state: State::Hidden, live: String::new(), offline: false, since: Instant::now(), serial: 0 });
+    let s = g.get_or_insert_with(|| Shared { state: State::Hidden, live: String::new(), offline: false, lost: false, hover: false, hint_until: None, since: Instant::now(), serial: 0 });
     f(s)
 }
 
@@ -68,6 +85,7 @@ pub fn show(s: State) {
         if matches!(s, State::Listening { .. }) {
             sh.live.clear();
             sh.offline = false;
+            sh.lost = false;
         }
         sh.state = s;
         sh.since = Instant::now();
@@ -87,6 +105,32 @@ pub fn live(t: &str) {
 /// The live link could not open: the pill says so, recording goes on.
 pub fn offline() {
     with(|sh| sh.offline = true);
+}
+
+/// The live link broke while you speak (true), or came back (false). Recording never stops.
+pub fn lost(on: bool) {
+    with(|sh| sh.lost = on);
+}
+
+/// "Click or Ctrl Win to talk" for a few seconds, so you can see Sondar is on.
+pub fn hint(secs: u64) {
+    with(|sh| sh.hint_until = Some(Instant::now() + std::time::Duration::from_secs(secs)));
+    let h = HWND_PILL.load(Ordering::SeqCst);
+    if h != 0 {
+        unsafe { PostMessageW(h as HWND, WM_PILL, 0, 0) };
+    }
+}
+
+/// The resting bar is on in Settings (it is, unless turned off).
+fn rest_on() -> bool {
+    crate::util::load_json("settings.json")["rest_bar"].as_bool().unwrap_or(true)
+}
+
+/// A full-screen app, game or presentation is in front: the resting bar steps aside.
+fn fullscreen() -> bool {
+    let mut q = 0;
+    unsafe { windows_sys::Win32::UI::Shell::SHQueryUserNotificationState(&mut q) };
+    matches!(q, 2..=4)
 }
 
 pub fn notice(icon: Icon, bold: &str, dim: &str, button: Option<(&str, Act)>, secs: u64) {
@@ -332,6 +376,10 @@ struct Ui {
     t0: Instant,
     serial: u64,
     pal: Pal,
+    last_tick: Instant,
+    rest_ok: bool,
+    tracking: bool,
+    rest_painted: bool,
 }
 
 thread_local! {
@@ -340,7 +388,8 @@ thread_local! {
 
 enum It {
     Logo,
-    Bars,
+    Bars(bool),
+    Key(String),
     Txt { s: String, k: u8, color: u32, maxw: f32, fade: bool, shimmer: bool },
     Tag(String),
     Ico(Icon),
@@ -382,33 +431,47 @@ fn tail_fit(r: &Res, s: &str, k: u8, maxw: f32) -> (String, bool) {
 
 fn icon_color(i: Icon) -> u32 {
     match i {
-        Icon::Ok => GREEN,
-        Icon::Warn => AMBER,
-        Icon::Err => RED,
+        Icon::Ok | Icon::Check => GREEN,
+        Icon::Warn | Icon::Mic | Icon::KeyWarn | Icon::NoWifi | Icon::Cloud | Icon::Gauge => AMBER,
+        Icon::Err | Icon::MicOff | Icon::Key => RED,
+        Icon::Copied | Icon::Talk => BLUE,
+    }
+}
+
+fn icon_w(i: Icon) -> f32 {
+    if matches!(i, Icon::Ok | Icon::Warn | Icon::Err) { 7.0 } else { 16.0 }
+}
+
+/// Anything that closes by itself and stays long enough to read shows its time left round its border.
+fn countdown(s: &State) -> Option<f32> {
+    match s {
+        State::Card { .. } => Some(CARD_SECS),
+        State::Notice { secs, .. } if *secs >= 3 => Some(*secs as f32),
+        _ => None,
     }
 }
 
 
-fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) -> (Vec<It>, f32, f32) {
+fn row_for(state: &State, live: &str, offline: bool, lost: bool, hinting: bool, p: &Pal) -> (Vec<It>, f32, f32) {
     // items, left padding, right padding (logical px)
     let s = |t: &str| t.to_string();
+    let txt = |t: &str, color: u32| It::Txt { s: t.to_string(), k: 0, color, maxw: 300.0, fade: false, shimmer: false };
+    let key = |t: &str| It::Key(t.to_string());
     match state {
         State::Listening { style } => {
-            let mut v = vec![It::Bars, It::Gap(9.0)];
-            if !live.trim().is_empty() {
+            let mut v = vec![It::Bars(lost || offline), It::Gap(9.0)];
+            if lost || (offline && live.trim().is_empty()) {
+                v = vec![It::Ico(Icon::NoWifi), It::Gap(8.0), txt(if lost { "Connection lost" } else { "Offline" }, p.ink), It::Gap(6.0),
+                    txt(if lost { "still recording" } else { "recording, sends later" }, p.dim), It::Gap(9.0), It::Bars(true)];
+            } else if !live.trim().is_empty() {
                 v.push(It::Txt { s: live.trim().to_string(), k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: false });
-            } else if offline {
-                v.push(It::Txt { s: s("Offline. Recording, sends when you stop"), k: 0, color: AMBER, maxw: 300.0, fade: false, shimmer: false });
             } else {
-                v.push(It::Txt { s: s("Listening"), k: 0, color: p.dim, maxw: 300.0, fade: false, shimmer: false });
+                v.push(txt("Listening", p.dim));
             }
-            v.push(It::Gap(10.0));
             if let Some(st) = style {
+                v.push(It::Gap(10.0));
                 v.push(It::Tag(st.clone()));
-            } else if let Some(It::Gap(_)) = v.last() {
-                v.pop();
             }
-            let _ = since;
             (v, 12.0, 14.0)
         }
         State::Writing => {
@@ -416,39 +479,69 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
             (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: true }], 14.0, 14.0)
         }
         State::Pasted { words, note } => {
-            let mut v = vec![It::Ico(Icon::Ok), It::Gap(8.0), It::Txt { s: s("Pasted"), k: 0, color: p.ink, maxw: 200.0, fade: false, shimmer: false }, It::Gap(6.0)];
+            let mut v = vec![It::Ico(if note.is_some() { Icon::Warn } else { Icon::Check }), It::Gap(8.0), txt("Pasted", p.ink), It::Gap(6.0)];
             match note {
-                Some(n) => v.push(It::Txt { s: n.clone(), k: 0, color: p.dim, maxw: 300.0, fade: false, shimmer: false }),
+                Some(n) => v.push(txt(n, p.dim)),
                 None => v.push(It::Txt { s: format!("{words} word{}", if *words == 1 { "" } else { "s" }), k: 2, color: p.dim, maxw: 120.0, fade: false, shimmer: false }),
             }
-            (v, 13.0, 14.0)
+            (v, 11.0, 14.0)
         }
         State::Notice { icon, bold, dim, button, .. } => {
             let mut v = vec![It::Ico(*icon), It::Gap(8.0), It::Txt { s: bold.clone(), k: 0, color: p.ink, maxw: 280.0, fade: false, shimmer: false }];
             if !dim.is_empty() {
-                v.push(It::Gap(4.0));
+                v.push(It::Gap(6.0));
                 v.push(It::Txt { s: dim.clone(), k: 0, color: p.dim, maxw: 280.0, fade: false, shimmer: false });
             }
             let right = if let Some((l, a)) = button {
                 v.push(It::Gap(10.0));
                 v.push(It::Btn(l.clone(), false, a.clone()));
-                4.0
+                5.0
             } else {
                 14.0
             };
-            (v, 13.0, right)
+            (v, 11.0, right)
         }
-        State::Cancelled => (vec![It::Txt { s: s("Cancelled"), k: 0, color: p.dim, maxw: 200.0, fade: false, shimmer: false }], 14.0, 14.0),
-        State::Hidden | State::Card { .. } => (vec![], 0.0, 0.0),
+        State::Card { title, .. } => {
+            let ic = if title.starts_with("Copied") { Icon::Copied } else { Icon::Check };
+            (vec![It::Ico(ic), It::Gap(8.0), txt(title, p.ink), It::Gap(7.0), txt("press", p.dim), It::Gap(7.0), key("Ctrl"), It::Gap(4.0), key("V")], 11.0, 12.0)
+        }
+        State::Cancelled => (vec![txt("Cancelled", p.dim)], 14.0, 14.0),
+        State::Hidden if hinting => (vec![It::Ico(Icon::Talk), It::Gap(8.0), txt("Click or", p.ink), It::Gap(7.0), key("Ctrl"), It::Gap(4.0), key("Win"), It::Gap(7.0), txt("to talk", p.dim)], 11.0, 14.0),
+        State::Hidden => (vec![], 0.0, 0.0),
     }
+}
+
+/// The time-left line: starts at the top middle and runs clockwise round the pill, shrinking as time passes.
+unsafe fn capsule_progress(g: P, pen: P, x: f32, y: f32, w: f32, h: f32, frac: f32) {
+    let r = h / 2.0;
+    let cx = x + w / 2.0;
+    let arc = std::f32::consts::PI * r;
+    let half = (w / 2.0 - r).max(0.0);
+    let mut left = (2.0 * half + 2.0 * arc + (w - 2.0 * r).max(0.0)) * frac.clamp(0.0, 1.0);
+    let mut seg = |len: f32, draw: &mut dyn FnMut(f32)| {
+        if left <= 0.0 {
+            return;
+        }
+        let t = (left / len.max(0.001)).min(1.0);
+        draw(t);
+        left -= len;
+    };
+    seg(half, &mut |t| { GdipDrawLine(g, pen, cx, y, cx + half * t, y); });
+    seg(arc, &mut |t| { GdipDrawArc(g, pen, x + w - 2.0 * r, y, 2.0 * r, h, -90.0, 180.0 * t); });
+    seg(w - 2.0 * r, &mut |t| { GdipDrawLine(g, pen, x + w - r, y + h, x + w - r - (w - 2.0 * r) * t, y + h); });
+    seg(arc, &mut |t| { GdipDrawArc(g, pen, x, y, 2.0 * r, h, 90.0, 180.0 * t); });
+    seg(half, &mut |t| { GdipDrawLine(g, pen, x + r, y, x + r + half * t, y); });
 }
 
 // ------------------------------------------------------------------ drawing
 
 /// Draws the current state into a fresh buffer and hands it to Windows. Returns false when nothing to show.
 unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
-    let (state, live, offline, since) = with(|sh| (sh.state.clone(), sh.live.clone(), sh.offline, sh.since));
-    if matches!(state, State::Hidden) && ui.vis <= 0.0 {
+    let (state, live, offline, lost, since, hover, hint_until) =
+        with(|sh| (sh.state.clone(), sh.live.clone(), sh.offline, sh.lost, sh.since, sh.hover, sh.hint_until));
+    let hinting = hover || hint_until.is_some_and(|t| Instant::now() < t);
+    let resting = matches!(state, State::Hidden) && !hinting;
+    if matches!(state, State::Hidden) && (!ui.rest_ok || ui.vis <= 0.0 && ui.target <= 0.0) {
         return false;
     }
     let sc = ui.anchor.2;
@@ -467,16 +560,16 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     ui.buttons.clear();
 
     // ---- layout
-    let card = if let State::Card { title, text: body } = &state { Some((title.clone(), body.clone())) } else { None };
-    let (items, lp, rp) = row_for(&state, &live, offline, since, p);
+    let (items, lp, rp) = row_for(&state, &live, offline, lost, hinting, p);
     let mut widths = Vec::with_capacity(items.len());
     let mut texts: Vec<(String, bool)> = Vec::with_capacity(items.len());
     for it in &items {
         let (w, tx) = match it {
             It::Logo => (30.0 * sc, (String::new(), false)),
-            It::Bars => (16.0 * sc, (String::new(), false)),
+            It::Bars(_) => (16.0 * sc, (String::new(), false)),
+            It::Key(s) => (r.width(s, 2) + 12.0 * sc, (String::new(), false)),
             It::Gap(g) => (g * sc, (String::new(), false)),
-            It::Ico(_) => (7.0 * sc, (String::new(), false)),
+            It::Ico(k) => (icon_w(*k) * sc, (String::new(), false)),
             It::Tag(s) => (r.width(s, 2), (String::new(), false)),
             It::Btn(s, ..) => (r.width(s, 1) + 18.0 * sc, (String::new(), false)),
             It::Txt { s, k, maxw, fade, .. } => {
@@ -487,11 +580,8 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
         widths.push(w);
         texts.push(tx);
     }
-    let (pw, ph) = if let Some((title, _)) = &card {
-        ((29.0 + 10.0 + 22.0 + 7.0) * sc + r.width(title, 1), 36.0 * sc)
-    } else {
-        ((lp + rp) * sc + widths.iter().sum::<f32>(), 32.0 * sc)
-    };
+    // resting: a small bar like a phone's home bar, inside a larger see-through patch that catches the pointer
+    let (pw, ph) = if resting { (84.0 * sc, 26.0 * sc) } else { ((lp + rp) * sc + widths.iter().sum::<f32>(), 34.0 * sc) };
     let (ww, wh) = ((pw + 2.0 * m).ceil() as i32, (ph + 2.0 * m).ceil() as i32);
 
     // ---- canvas
@@ -510,42 +600,25 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     GdipCreateBitmapFromScan0(ww, wh, ww * 4, PARGB, bits as *mut u8, &mut img);
     let g = graphics(img);
 
-    // ---- shadow, glass, edge
     let (x0, y0) = (m, m);
-    for i in 0..6 {
-        let f = i as f32;
-        let a = (0.045 * (1.0 - f / 6.0) * 255.0) as u32;
-        rrect(g, x0 - f * 1.4 * sc, y0 - f * 1.0 * sc + 3.0 * sc, pw + f * 2.8 * sc, ph + f * 2.0 * sc, ph / 2.0 + f * 1.4 * sc, a << 24, 0, 0.0);
-    }
-    let radius = ph / 2.0;
-    rrect(g, x0, y0, pw, ph, radius, p.bg, p.edge, 1.0 * sc);
-
-    if let Some((title, _)) = card {
-        // ---- copied: one small row that says so and leaves by itself; the ring round the X is the time left
-        let cy = y0 + ph / 2.0;
-        draw_icon(g, r, Icon::Ok, x0 + 14.0 * sc, cy - 3.5 * sc, sc);
-        text(g, &title, r.bold, r.one, RectF { x: x0 + 29.0 * sc, y: y0, w: pw, h: ph }, p.ink);
-        let d = 22.0 * sc;
-        let (bx, by) = (x0 + pw - 7.0 * sc - d, cy - d / 2.0);
-        let left = (1.0 - since.elapsed().as_secs_f32() / CARD_SECS).clamp(0.0, 1.0);
-        let mut pen = std::ptr::null_mut();
-        GdipCreatePen1(p.ghost, 2.0 * sc, 2, &mut pen);
-        GdipDrawArc(g, pen, bx + sc, by + sc, d - 2.0 * sc, d - 2.0 * sc, 0.0, 360.0);
-        GdipDeletePen(pen);
-        GdipCreatePen1(BLUE, 2.0 * sc, 2, &mut pen);
-        GdipSetPenStartCap(pen, 2);
-        GdipSetPenEndCap(pen, 2);
-        if left > 0.0 {
-            GdipDrawArc(g, pen, bx + sc, by + sc, d - 2.0 * sc, d - 2.0 * sc, -90.0, 360.0 * left);
-        }
-        GdipDeletePen(pen);
-        GdipCreatePen1(with_alpha(p.ink, 0.75), 1.5 * sc, 2, &mut pen);
-        let (mx, my, k) = (bx + d / 2.0, cy, 3.5 * sc);
-        GdipDrawLine(g, pen, mx - k, my - k, mx + k, my + k);
-        GdipDrawLine(g, pen, mx - k, my + k, mx + k, my - k);
-        GdipDeletePen(pen);
-        ui.buttons.push((RectF { x: bx, y: by, w: d, h: d }, Act::Close));
+    if resting {
+        // almost clear (alpha 1) so the pointer finds it, with the bar at the bottom
+        rrect(g, x0, y0, pw, ph, ph / 2.0, 0x01000000, 0, 0.0);
+        let (bw, bh) = (44.0 * sc, 6.0 * sc);
+        let (bx, by) = (x0 + (pw - bw) / 2.0, y0 + ph - bh - 4.0 * sc);
+        rrect(g, bx - 1.0 * sc, by - 1.0 * sc + 1.5 * sc, bw + 2.0 * sc, bh + 2.0 * sc, bh, 0x22000000, 0, 0.0);
+        rrect(g, bx, by, bw, bh, bh / 2.0, (p.bg & 0x00FF_FFFF) | 0xF0000000, p.edge, 1.0 * sc);
+        ui.buttons.push((RectF { x: x0, y: y0, w: pw, h: ph }, Act::Talk));
     } else {
+        // ---- shadow, glass, edge
+        for i in 0..6 {
+            let f = i as f32;
+            let a = (0.045 * (1.0 - f / 6.0) * 255.0) as u32;
+            rrect(g, x0 - f * 1.4 * sc, y0 - f * 1.0 * sc + 3.0 * sc, pw + f * 2.8 * sc, ph + f * 2.0 * sc, ph / 2.0 + f * 1.4 * sc, a << 24, 0, 0.0);
+        }
+        let radius = ph / 2.0;
+        rrect(g, x0, y0, pw, ph, radius, p.bg, p.edge, 1.0 * sc);
+
         // ---- one row
         let mut x = x0 + lp * sc;
         let cy = y0 + ph / 2.0;
@@ -555,17 +628,22 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
                 It::Logo => {
                     GdipDrawImageRect(g, ui.logo, x, cy - 15.0 * sc, 30.0 * sc, 30.0 * sc);
                 }
-                It::Bars => {
+                It::Bars(amber) => {
                     let lvl = ui.level;
                     for b in 0..4 {
                         let wave = 0.55 + 0.45 * ((t * 8.5 + b as f32 * 1.25).sin()).abs();
                         let shape = [0.6, 1.0, 0.8, 0.5][b];
                         let h = (3.0 + 10.0 * lvl * wave * shape) * sc;
-                        rrect(g, x + b as f32 * 4.5 * sc, cy - h / 2.0, 2.0 * sc, h, 1.0 * sc, p.bars, 0, 0.0);
+                        rrect(g, x + b as f32 * 4.5 * sc, cy - h / 2.0, 2.0 * sc, h, 1.0 * sc, if *amber { AMBER } else { p.bars }, 0, 0.0);
                     }
                 }
+                It::Key(s) => {
+                    let kh = 19.0 * sc;
+                    rrect(g, x, cy - kh / 2.0, w, kh, 5.0 * sc, p.ghost, p.edge, 1.0 * sc);
+                    text(g, s, r.small, r.one, RectF { x: x + 6.0 * sc, y: cy - kh / 2.0, w: w, h: kh }, p.ink);
+                }
                 It::Gap(_) => {}
-                It::Ico(k) => draw_icon(g, r, *k, x, cy - 3.5 * sc, sc),
+                It::Ico(k) => draw_icon(g, *k, x, cy, sc, p),
                 It::Tag(s) => {
                     text(g, s, r.small, r.one, RectF { x, y: y0, w: w + 2.0, h: ph }, p.dim);
                 }
@@ -594,6 +672,29 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
             }
             x += w;
         }
+
+        // ---- time left: a line round the border, no X. Clicking the pill closes it sooner.
+        if let Some(secs) = countdown(&state) {
+            let left = 1.0 - since.elapsed().as_secs_f32() / secs;
+            if left > 0.0 {
+                let mut pen = std::ptr::null_mut();
+                GdipCreatePen1(BLUE, 2.0 * sc, 2, &mut pen);
+                GdipSetPenStartCap(pen, 2);
+                GdipSetPenEndCap(pen, 2);
+                let i = 1.0 * sc;
+                capsule_progress(g, pen, x0 + i, y0 + i, pw - 2.0 * i, ph - 2.0 * i, left);
+                GdipDeletePen(pen);
+            }
+        }
+        // the pill itself: start or finish while talking or resting, close a message
+        let whole = match &state {
+            State::Hidden | State::Listening { .. } => Some(Act::Talk),
+            st if auto_hide_after(st).is_some() => Some(Act::Close),
+            _ => None,
+        };
+        if let Some(a) = whole {
+            ui.buttons.push((RectF { x: x0, y: y0, w: pw, h: ph }, a));
+        }
     }
 
     // ---- to the screen: slide up 8 px and fade in
@@ -614,12 +715,85 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     true
 }
 
-unsafe fn draw_icon(g: P, _r: &Res, k: Icon, x: f32, y: f32, sc: f32) {
-    // a 7 px dot: green done, amber look, red problem
+unsafe fn draw_icon(g: P, k: Icon, x: f32, cy: f32, sc: f32, p: &Pal) {
+    let c = icon_color(k);
     let mut b = std::ptr::null_mut();
-    GdipCreateSolidFill(icon_color(k), &mut b);
-    GdipFillEllipse(g, b, x, y, 7.0 * sc, 7.0 * sc);
-    GdipDeleteBrush(b);
+    if matches!(k, Icon::Ok | Icon::Warn | Icon::Err) {
+        // a 7 px dot: green done, amber look, red problem
+        GdipCreateSolidFill(c, &mut b);
+        GdipFillEllipse(g, b, x, cy - 3.5 * sc, 7.0 * sc, 7.0 * sc);
+        GdipDeleteBrush(b);
+        return;
+    }
+    // small line pictures in a 16 px box, centred on cy
+    let u = |v: f32| v * sc;
+    let (l, t) = (x, cy - u(8.0));
+    let mut pen = std::ptr::null_mut();
+    GdipCreatePen1(c, u(1.6), 2, &mut pen);
+    GdipSetPenStartCap(pen, 2);
+    GdipSetPenEndCap(pen, 2);
+    let line = |x1: f32, y1: f32, x2: f32, y2: f32| { GdipDrawLine(g, pen, l + u(x1), t + u(y1), l + u(x2), t + u(y2)); };
+    let arc = |cx: f32, cyy: f32, r: f32, a0: f32, sw: f32| { GdipDrawArc(g, pen, l + u(cx - r), t + u(cyy - r), u(2.0 * r), u(2.0 * r), a0, sw); };
+    let mic = || {
+        rrect(g, l + u(5.5), t + u(1.5), u(5.0), u(8.5), u(2.5), 0, c, u(1.6));
+        arc(8.0, 7.5, 4.6, 0.0, 180.0);
+        line(8.0, 12.3, 8.0, 14.6);
+    };
+    match k {
+        Icon::Check => {
+            GdipCreateSolidFill(c, &mut b);
+            GdipFillEllipse(g, b, l + u(1.0), t + u(1.0), u(14.0), u(14.0));
+            GdipDeleteBrush(b);
+            let mut pk = std::ptr::null_mut();
+            GdipCreatePen1(0xFFFFFFFF, u(1.8), 2, &mut pk);
+            GdipSetPenStartCap(pk, 2);
+            GdipSetPenEndCap(pk, 2);
+            GdipDrawLine(g, pk, l + u(4.8), t + u(8.2), l + u(7.0), t + u(10.4));
+            GdipDrawLine(g, pk, l + u(7.0), t + u(10.4), l + u(11.3), t + u(5.8));
+            GdipDeletePen(pk);
+        }
+        Icon::Copied => {
+            rrect(g, l + u(3.0), t + u(2.5), u(10.0), u(12.0), u(2.2), 0, c, u(1.6));
+            rrect(g, l + u(5.5), t + u(1.0), u(5.0), u(3.0), u(1.2), c, 0, 0.0);
+            line(5.8, 8.0, 10.2, 8.0);
+            line(5.8, 11.0, 9.0, 11.0);
+        }
+        Icon::Talk | Icon::Mic => mic(),
+        Icon::MicOff => {
+            mic();
+            line(2.0, 2.0, 14.0, 14.0);
+        }
+        Icon::Key | Icon::KeyWarn => {
+            arc(5.0, 8.0, 3.3, 0.0, 360.0);
+            line(8.3, 8.0, 15.0, 8.0);
+            line(12.6, 8.0, 12.6, 10.6);
+            line(14.8, 8.0, 14.8, 10.2);
+        }
+        Icon::NoWifi => {
+            arc(8.0, 13.0, 10.0, 225.0, 90.0);
+            arc(8.0, 13.0, 6.2, 225.0, 90.0);
+            GdipCreateSolidFill(c, &mut b);
+            GdipFillEllipse(g, b, l + u(6.6), t + u(11.6), u(2.8), u(2.8));
+            GdipDeleteBrush(b);
+            line(2.0, 2.0, 14.0, 14.0);
+        }
+        Icon::Cloud => {
+            arc(6.0, 9.0, 3.6, 90.0, 180.0);
+            arc(9.0, 7.0, 4.2, 200.0, 160.0);
+            arc(12.2, 10.0, 2.6, 270.0, 180.0);
+            line(6.0, 12.6, 12.2, 12.6);
+            line(8.6, 7.5, 8.6, 11.0);
+            line(7.1, 9.0, 8.6, 7.5);
+            line(10.1, 9.0, 8.6, 7.5);
+        }
+        Icon::Gauge => {
+            arc(8.0, 10.5, 6.5, 180.0, 180.0);
+            line(8.0, 10.5, 11.6, 6.6);
+        }
+        Icon::Ok | Icon::Warn | Icon::Err => {}
+    }
+    GdipDeletePen(pen);
+    let _ = p;
 }
 
 /// Draws a button, remembers where it is for clicks, returns its width.
@@ -666,6 +840,11 @@ fn auto_hide_after(s: &State) -> Option<f32> {
 fn act(a: Act) {
     match a {
         Act::Close => show(State::Hidden),
+        Act::Talk => crate::hook::talk(),
+        Act::Keys => {
+            show(State::Hidden);
+            crate::tray::open_dashboard();
+        }
         Act::History => {
             show(State::Hidden);
             crate::tray::open_dashboard();
@@ -694,8 +873,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_PILL => {
             UI.with(|u| {
                 if let Some(ui) = u.borrow_mut().as_mut() {
-                    let visible = with(|sh| !matches!(sh.state, State::Hidden));
-                    if visible {
+                    let hidden = with(|sh| matches!(sh.state, State::Hidden));
+                    ui.rest_ok = rest_on() && !fullscreen();
+                    ui.rest_painted = false;
+                    if !hidden || ui.rest_ok {
                         if ui.vis <= 0.0 {
                             place(ui);
                             ui.pal = palette();
@@ -714,14 +895,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             UI.with(|u| {
                 if let Some(ui) = u.borrow_mut().as_mut() {
+                    let now = Instant::now();
+                    let dt = now.duration_since(ui.last_tick);
+                    ui.last_tick = now;
                     // fade in/out over ~150 ms
                     let step = 0.11;
                     ui.vis = if ui.target > ui.vis { (ui.vis + step).min(1.0) } else { (ui.vis - step).max(0.0) };
                     // mic level, smoothed: up fast, down slow
                     let raw = (crate::audio::LEVEL.load(Ordering::Relaxed) as f32 / 9000.0).min(1.0).sqrt();
                     ui.level = if raw > ui.level { ui.level * 0.4 + raw * 0.6 } else { ui.level * 0.85 + raw * 0.15 };
-                    // states that leave by themselves
-                    let (st, since, serial) = with(|sh| (sh.state.clone(), sh.since, sh.serial));
+                    let (st, since, serial, hover) = with(|sh| (sh.state.clone(), sh.since, sh.serial, sh.hover));
+                    // the pointer on a message holds its countdown
+                    if hover && auto_hide_after(&st).is_some() {
+                        with(|sh| sh.since += dt);
+                    }
+                    // states that leave by themselves: back to the resting bar
                     if let Some(secs) = auto_hide_after(&st) {
                         if since.elapsed().as_secs_f32() > secs && serial == ui.serial {
                             with(|sh| {
@@ -730,23 +918,88 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                                     sh.serial += 1;
                                 }
                             });
-                            ui.target = 0.0;
+                            ui.serial = with(|sh| sh.serial);
+                            ui.rest_ok = rest_on() && !fullscreen();
+                            ui.rest_painted = false;
+                            ui.target = if ui.rest_ok { 1.0 } else { 0.0 };
                         }
                     }
-                    let drawn = paint(hwnd, ui);
-                    let animating = matches!(st, State::Listening { .. } | State::Writing | State::Card { .. });
-                    if ui.vis <= 0.0 && ui.target <= 0.0 || !drawn {
+                    let (st, hinting) = with(|sh| (sh.state.clone(), sh.hover || sh.hint_until.is_some_and(|t| Instant::now() < t)));
+                    let hidden = matches!(st, State::Hidden);
+                    if hidden {
+                        // resting: step aside for full-screen apps, follow the screen you work on
+                        let ok = rest_on() && !fullscreen();
+                        if ok != ui.rest_ok {
+                            ui.rest_ok = ok;
+                            ui.rest_painted = false;
+                            ui.target = if ok { 1.0 } else { 0.0 };
+                            if ok {
+                                place(ui);
+                                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                            }
+                        } else if ok {
+                            let before = ui.anchor;
+                            place(ui);
+                            if before != ui.anchor {
+                                ui.rest_painted = false;
+                            }
+                        }
+                    }
+                    let still = hidden && !hinting && ui.rest_painted && ui.vis >= 1.0 && ui.target >= 1.0;
+                    let drawn = if still { true } else { paint(hwnd, ui) };
+                    if hidden && !hinting && ui.vis >= 1.0 {
+                        ui.rest_painted = true;
+                    }
+                    let animating = matches!(st, State::Listening { .. } | State::Writing) || countdown(&st).is_some();
+                    let fading = ui.vis < ui.target || (ui.vis > 0.0 && ui.vis > ui.target);
+                    if !drawn || ui.vis <= 0.0 && ui.target <= 0.0 {
                         ShowWindow(hwnd, SW_HIDE);
-                        KillTimer(hwnd, 1);
-                    } else if !animating && ui.vis >= 1.0 && auto_hide_after(&st).is_none() {
-                        KillTimer(hwnd, 1); // a card at rest costs nothing
-                    } else if !animating && ui.vis >= 1.0 {
-                        SetTimer(hwnd, 1, 100, None); // only waiting to leave
-                    } else {
+                        if hidden && rest_on() {
+                            SetTimer(hwnd, 1, 1000, None); // waiting for the full-screen app to go
+                        } else {
+                            KillTimer(hwnd, 1);
+                        }
+                    } else if animating || fading {
                         SetTimer(hwnd, 1, 33, None);
+                    } else if hinting || auto_hide_after(&st).is_some() {
+                        SetTimer(hwnd, 1, 100, None); // only waiting to leave
+                    } else if hidden {
+                        SetTimer(hwnd, 1, 1000, None); // resting: one cheap look a second, no drawing
+                    } else {
+                        KillTimer(hwnd, 1); // a message at rest costs nothing
                     }
                 }
             });
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            UI.with(|u| {
+                if let Some(ui) = u.borrow_mut().as_mut() {
+                    if !ui.tracking {
+                        let mut tme = windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+                            dwFlags: windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
+                        ui.tracking = true;
+                        with(|sh| sh.hover = true);
+                        PostMessageW(hwnd, WM_PILL, 0, 0);
+                    }
+                }
+            });
+            return 0;
+        }
+        0x02A3 => {
+            // WM_MOUSELEAVE
+            UI.with(|u| {
+                if let Some(ui) = u.borrow_mut().as_mut() {
+                    ui.tracking = false;
+                }
+            });
+            with(|sh| sh.hover = false);
+            PostMessageW(hwnd, WM_PILL, 0, 0);
             return 0;
         }
         WM_SETCURSOR => {
@@ -822,14 +1075,12 @@ pub fn start() {
             inst,
             std::ptr::null(),
         );
-        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette() };
+        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last_tick: Instant::now(), rest_ok: false, tracking: false, rest_painted: false };
         place(&mut ui);
         UI.with(|u| *u.borrow_mut() = Some(ui));
         HWND_PILL.store(hwnd as isize, Ordering::SeqCst);
-        // a state set before the window existed
-        if with(|sh| !matches!(sh.state, State::Hidden)) {
-            PostMessageW(hwnd, WM_PILL, 0, 0);
-        }
+        // the resting bar, or a state set before the window existed
+        PostMessageW(hwnd, WM_PILL, 0, 0);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);

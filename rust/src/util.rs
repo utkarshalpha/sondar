@@ -2,6 +2,10 @@ use std::io::Write;
 use std::path::PathBuf;
 
 pub fn home() -> PathBuf {
+    // tests point SONDAR_HOME at a copy, so they never touch your real settings
+    if let Ok(h) = std::env::var("SONDAR_HOME") {
+        return PathBuf::from(h);
+    }
     let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
     PathBuf::from(base).join(".sondar")
 }

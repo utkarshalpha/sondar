@@ -47,8 +47,10 @@ fn test_style(path: &str) {
     let out = util::home().join("native-test-out.txt");
     let Ok(b) = std::fs::read(path) else { let _ = std::fs::write(&out, "ERROR cannot read clip"); return };
     let lang = lang();
-    let key = util::key("deepgram");
-    let heard = deepgram::transcribe_file(&key, lang, b.get(44..).unwrap_or(&[])).unwrap_or_default();
+    let heard = match deepgram::transcribe_any(lang, b.get(44..).unwrap_or(&[])) {
+        Ok((t, backup)) => format!("{}{t}", if backup { "[backup speech] " } else { "" }),
+        Err(e) => format!("[speech failed: {e:?}]"),
+    };
     let mode = styles::current();
     let t = Instant::now();
     let text = polish::rewrite(heard.trim(), lang, &mode);
@@ -126,10 +128,13 @@ fn main() {
         tray::open_dashboard(); // first run: straight to Settings > Keys
     }
     pill::start();
+    pill::hint(3); // "Click or Ctrl Win to talk", so you can see Sondar is on
     if open {
         tray::open_dashboard();
     }
     log(&format!("native test build started, {} MB", memory_mb()));
+    recover();
+    thread::spawn(send_saved_loop);
 
     let mut session: Option<Session> = None;
     for ev in rx {
@@ -140,9 +145,9 @@ fn main() {
                     log(&format!("could not start: {e}"));
                     util::sound("error");
                     if e.contains("key") {
-                        pill::notice(pill::Icon::Err, "Add your Deepgram key to start.", "", Some(("Add key", pill::Act::History)), 8);
+                        pill::notice(pill::Icon::Key, "Add your Deepgram key", "to start talking", Some(("Add key", pill::Act::Keys)), 8);
                     } else {
-                        pill::notice(pill::Icon::Err, "Microphone not found.", "", Some(("Settings", pill::Act::MicSettings)), 8);
+                        pill::notice(pill::Icon::MicOff, "No microphone", "plug one in or check Windows", Some(("Settings", pill::Act::MicSettings)), 8);
                     }
                 }
             },
@@ -159,6 +164,8 @@ fn main() {
                 s.cancel.store(true, Ordering::SeqCst);
                 s.stop.store(true, Ordering::SeqCst);
                 pill::show(pill::State::Cancelled);
+                let _ = s.worker.join();
+                let _ = std::fs::remove_file(deepgram::Keep::path()); // cancelled: nothing to keep
                 log("cancelled");
             }
             (Event::Cancel, None) => {}
@@ -197,31 +204,41 @@ fn finish(s: Session) {
     let out = s.worker.join().ok().flatten();
     let Some(out) = out else {
         log("no result");
+        let _ = std::fs::remove_file(deepgram::Keep::path());
         pill::show(pill::State::Hidden);
         return;
     };
     let mut saved: Option<std::path::PathBuf> = None;
+    let mut backup_speech = false;
+    let mut key_problem = false;
     let mut text = out.text.trim().to_string();
     let spoke = out.audio.len() as f32 / 32000.0;
     // the live link broke, or came back empty although you spoke: send the whole recording again
     if out.broken || (text.is_empty() && spoke > 1.5 && audio::PEAK.load(Ordering::Relaxed) > 1500) {
         log(&format!("live result incomplete ({} chars for {spoke:.0}s): sending the whole recording", text.len()));
-        let key = crate::util::key("deepgram");
-        match deepgram::transcribe_file(&key, s.lang, &out.audio) {
-            Some(t) if t.trim().chars().count() >= text.chars().count() => text = t.trim().to_string(),
-            Some(_) => {}
-            None => {
-                // no internet: keep the recording so it is never lost
-                let dir = util::home().join("unsent recordings");
-                let _ = std::fs::create_dir_all(&dir);
-                let (y, m, d, h, mi) = history::now();
-                let f = dir.join(format!("{y}-{m:02}-{d:02} {h:02}.{mi:02}.wav"));
-                let _ = std::fs::write(&f, deepgram::wav(&out.audio));
+        match deepgram::transcribe_any(s.lang, &out.audio) {
+            Ok((t, backup)) if t.trim().chars().count() >= text.chars().count() => {
+                text = t.trim().to_string();
+                backup_speech = backup;
+            }
+            Ok(_) => {}
+            Err(deepgram::Fail::Offline) => {
+                // no internet: keep the recording so it is never lost; it is sent by itself when the internet is back
+                let f = keep_unsent(&out.audio, "");
                 log(&format!("no internet: recording kept in {}", f.display()));
                 saved = Some(f);
             }
+            Err(why) => {
+                if text.is_empty() {
+                    // the speech services refused or are down: keep it too, and say which key to look at
+                    let f = keep_unsent(&out.audio, "");
+                    key_problem = why == deepgram::Fail::Key;
+                    saved = Some(f);
+                }
+            }
         }
     }
+    let _ = std::fs::remove_file(deepgram::Keep::path()); // it is either used now or kept in unsent recordings
     let _ = std::fs::write(util::home().join("last recording.wav"), deepgram::wav(&out.audio));
     let heard = Instant::now();
     let text = if text.is_empty() {
@@ -237,23 +254,26 @@ fn finish(s: Session) {
     if text.is_empty() {
         util::sound("error");
         if let Some(f) = saved {
-            pill::notice(pill::Icon::Err, "No internet.", "Recording saved.", Some(("Retry", pill::Act::Retry(f.to_string_lossy().into()))), 20);
+            let retry = Some(("Retry", pill::Act::Retry(f.to_string_lossy().into())));
+            if key_problem {
+                pill::notice(pill::Icon::Key, "Speech key not working", "recording saved", Some(("Fix", pill::Act::Keys)), 10);
+            } else {
+                pill::notice(pill::Icon::Cloud, "Saved offline", "sends when you're back online", retry, 20);
+            }
             return;
         }
         let peak = audio::PEAK.load(Ordering::Relaxed);
         log(&format!("nothing heard (mic peak {peak} of 32767)"));
-        let hint = if peak < 1500 { "Check your mic." } else { "Try a bit closer." };
-        pill::notice(pill::Icon::Warn, "Nothing heard.", hint, Some(("Settings", pill::Act::SoundSettings)), 6);
+        let hint = if peak < 1500 { "check your mic" } else { "try a bit closer" };
+        pill::notice(pill::Icon::Mic, "Nothing heard", hint, Some(("Settings", pill::Act::SoundSettings)), 6);
         return;
     }
-    let busy = polish::BUSY.load(Ordering::Relaxed);
     if paste::can_paste() && paste::deliver(&text) {
-        let note = busy.then(|| "as spoken, clean-up unavailable".to_string());
-        pill::show(pill::State::Pasted { words: text.split_whitespace().count(), note });
+        pill::show(pill::State::Pasted { words: text.split_whitespace().count(), note: paste_note(backup_speech) });
     } else {
         paste::copy(&text);
         log("nowhere to paste: showed the card");
-        pill::show(pill::State::Card { title: "Copied. Press Ctrl + V to paste.".into(), text: text.clone() });
+        pill::show(pill::State::Card { title: "Copied".into(), text: text.clone() });
     }
     history::remember(&text);
     history::add_usage(stopped.duration_since(s.started).as_secs_f32());
@@ -280,24 +300,98 @@ fn lang() -> &'static str {
 }
 
 /// The pill's Retry: a recording kept while offline goes out again; the text lands on the clipboard and the card.
-pub fn retry_unsent(path: &str) {
-    let Ok(b) = std::fs::read(path) else { return pill::show(pill::State::Hidden) };
-    let key = crate::util::key("deepgram");
+/// The small line after "Pasted" when something was not as usual.
+fn paste_note(backup_speech: bool) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    static LIMIT_SAID: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(-1);
+    let day = history::now().2 as i64;
+    match polish::WHY.load(Relaxed) {
+        polish::KEY => Some("as spoken, Groq key not working".into()),
+        polish::LIMIT => Some("as spoken, daily limit reached".into()),
+        polish::NO_ANSWER => Some("as spoken, clean-up didn't respond".into()),
+        _ if backup_speech => Some("with backup speech, Deepgram not reachable".into()),
+        // the main model is full for today: said once a day, then quiet
+        _ if polish::ON_BACKUP.load(Relaxed) && LIMIT_SAID.swap(day, Relaxed) != day => Some("daily limit reached, backup on".into()),
+        _ => None,
+    }
+}
+
+/// Puts a recording in "unsent recordings", to go out when the internet is back. `tag` marks recovered ones.
+fn keep_unsent(pcm: &[u8], tag: &str) -> std::path::PathBuf {
+    let dir = util::home().join("unsent recordings");
+    let _ = std::fs::create_dir_all(&dir);
+    let (y, m, d, h, mi) = history::now();
+    let mut f = dir.join(format!("{y}-{m:02}-{d:02} {h:02}.{mi:02}{tag}.wav"));
+    let mut n = 2;
+    while f.exists() {
+        f = dir.join(format!("{y}-{m:02}-{d:02} {h:02}.{mi:02}{tag} ({n}).wav"));
+        n += 1;
+    }
+    let _ = std::fs::write(&f, deepgram::wav(pcm));
+    f
+}
+
+/// After a crash: the recording that was being made goes into "unsent recordings".
+fn recover() {
+    let p = deepgram::Keep::path();
+    if let Ok(pcm) = std::fs::read(&p) {
+        if pcm.len() > 32000 {
+            let f = keep_unsent(&pcm[..pcm.len() & !1], " recovered");
+            log(&format!("recovered a recording from last time: {}", f.display()));
+        }
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+/// Sends one kept recording. The text goes to the clipboard and History, never pasted into whatever is in front now.
+fn send_saved(path: &str) -> Result<(), deepgram::Fail> {
+    let b = std::fs::read(path).map_err(|_| deepgram::Fail::Other)?;
     let lang = lang();
-    match deepgram::transcribe_file(&key, lang, b.get(44..).unwrap_or(&[])) {
-        Some(t) if !t.trim().is_empty() => {
-            let text = polish::cleanup(t.trim(), lang);
-            paste::copy(&text);
-            history::remember(&text);
-            let _ = std::fs::remove_file(path);
-            log("unsent recording sent");
-            pill::show(pill::State::Card { title: "Sent and copied. Press Ctrl + V.".into(), text });
+    let (t, _) = deepgram::transcribe_any(lang, b.get(44..).unwrap_or(&[]))?;
+    let _ = std::fs::remove_file(path);
+    if t.trim().is_empty() {
+        log("unsent recording was silent");
+        return Ok(());
+    }
+    let text = polish::cleanup(t.trim(), lang);
+    paste::copy(&text);
+    history::remember(&text);
+    log("unsent recording sent");
+    let title = if path.contains(" recovered") { "Sent from last time" } else { "Recording sent" };
+    pill::show(pill::State::Card { title: title.into(), text });
+    Ok(())
+}
+
+/// The pill's Retry.
+pub fn retry_unsent(path: &str) {
+    match send_saved(path) {
+        Ok(()) => {}
+        Err(deepgram::Fail::Offline) => pill::notice(pill::Icon::Cloud, "Still offline", "sends when you're back online", Some(("Retry", pill::Act::Retry(path.to_string()))), 20),
+        Err(_) => pill::notice(pill::Icon::Key, "Speech key not working", "recording saved", Some(("Fix", pill::Act::Keys)), 10),
+    }
+}
+
+/// Every 15 s: if recordings are waiting and you are not talking, send the oldest. Quiet while offline.
+fn send_saved_loop() {
+    thread::sleep(std::time::Duration::from_secs(4));
+    loop {
+        let dir = util::home().join("unsent recordings");
+        let mut files: Vec<_> = std::fs::read_dir(&dir).map(|r| r.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect()).unwrap_or_default();
+        files.sort();
+        if let Some(f) = files.first() {
+            if !hook::recording() {
+                match send_saved(&f.to_string_lossy()) {
+                    Ok(()) => continue, // the next one, if any, right after
+                    Err(e) => {
+                        log(&format!("unsent recordings wait ({e:?})"));
+                        if e != deepgram::Fail::Offline {
+                            thread::sleep(std::time::Duration::from_secs(300)); // a key problem will not fix itself in 15 s
+                        }
+                    }
+                }
+            }
         }
-        Some(_) => {
-            let _ = std::fs::remove_file(path);
-            pill::notice(pill::Icon::Warn, "Nothing heard.", "The recording was silent.", None, 5);
-        }
-        None => pill::notice(pill::Icon::Err, "Still offline.", "Recording saved.", Some(("Retry", pill::Act::Retry(path.to_string()))), 20),
+        thread::sleep(std::time::Duration::from_secs(15));
     }
 }
 
@@ -316,33 +410,51 @@ fn pill_demo() {
         }
     };
     let wait = || thread::sleep(std::time::Duration::from_millis(2000));
+    let n = |i: Icon, b: &str, d: &str, btn: Option<(&str, Act)>| pill::notice(i, b, d, btn, 30);
+    // 0-2 s resting bar, 2-4 s the hint
+    wait();
+    pill::hint(2);
+    wait();
     pill::show(State::Listening { style: None });
     talk(20);
     pill::show(State::Listening { style: Some("Formal".into()) });
     pill::live("please share the deck before friday");
     talk(0);
     wait();
-    pill::show(State::Writing);
-    pill::live("Kal ki meeting mein thoda late ho jaunga.");
-    wait();
-    pill::show(State::Pasted { words: 12, note: None });
-    wait();
-    pill::show(State::Card { title: "Copied. Press Ctrl + V to paste.".into(), text: "Kal ki meeting mein thoda late ho jaunga, please text bhej dena before 5 baje aur Rahul ko bhi bata dena.".into() });
-    wait();
-    pill::notice(Icon::Err, "No internet.", "Recording saved.", Some(("Retry", Act::Retry(String::new()))), 20);
+    pill::show(State::Listening { style: None });
+    pill::lost(true);
     wait();
     pill::show(State::Listening { style: None });
     pill::offline();
     wait();
-    pill::notice(Icon::Warn, "Nothing heard.", "Check your mic.", Some(("Settings", Act::SoundSettings)), 6);
+    pill::show(State::Writing);
+    pill::live("Kal ki meeting mein thoda late ho jaunga.");
     wait();
-    pill::notice(Icon::Err, "Microphone not found.", "", Some(("Settings", Act::MicSettings)), 8);
+    pill::show(State::Pasted { words: 42, note: None });
+    thread::sleep(std::time::Duration::from_millis(1200));
+    pill::show(State::Pasted { words: 30, note: Some("as spoken, Groq key not working".into()) });
     wait();
-    pill::show(State::Pasted { words: 30, note: Some("as spoken, clean-up unavailable".into()) });
+    pill::show(State::Card { title: "Copied".into(), text: "x".into() });
     wait();
     pill::show(State::Cancelled);
+    thread::sleep(std::time::Duration::from_millis(1000));
+    n(Icon::Cloud, "Saved offline", "sends when you're back online", Some(("Retry", Act::Retry(String::new()))));
     wait();
-    pill::notice(Icon::Err, "Add your Deepgram key to start.", "", Some(("Add key", Act::History)), 8);
+    pill::show(State::Card { title: "Recording sent".into(), text: "x".into() });
+    wait();
+    pill::show(State::Pasted { words: 18, note: Some("daily limit reached, backup on".into()) });
+    wait();
+    n(Icon::Mic, "Nothing heard", "check your mic", Some(("Settings", Act::SoundSettings)));
+    wait();
+    n(Icon::MicOff, "No microphone", "plug one in or check Windows", Some(("Settings", Act::MicSettings)));
+    wait();
+    n(Icon::Key, "Speech key not working", "recording saved", Some(("Fix", Act::Keys)));
+    wait();
+    n(Icon::Key, "Add your Deepgram key", "to start talking", Some(("Add key", Act::Keys)));
+    wait();
+    pill::show(State::Pasted { words: 25, note: Some("with backup speech, Deepgram not reachable".into()) });
+    wait();
+    pill::show(State::Card { title: "Sent from last time".into(), text: "x".into() });
     wait();
     log(&format!("pill demo done, {} MB", memory_mb()));
 }

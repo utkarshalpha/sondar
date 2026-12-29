@@ -145,18 +145,44 @@ fn open(key: &str, lang: &str) -> Result<Ws, String> {
     Ok(ws)
 }
 
+/// Every chunk also goes to a file as you speak, so a crash never loses what was said.
+/// The next start finds it and sends it (see `recover` in main).
+pub struct Keep(Option<std::io::BufWriter<std::fs::File>>, Instant);
+impl Keep {
+    pub fn path() -> std::path::PathBuf {
+        crate::util::home().join("recording in progress.pcm")
+    }
+    fn new() -> Keep {
+        Keep(std::fs::File::create(Keep::path()).ok().map(std::io::BufWriter::new), Instant::now())
+    }
+    fn push(&mut self, c: &[u8]) {
+        use std::io::Write;
+        if let Some(f) = self.0.as_mut() {
+            let _ = f.write_all(c);
+            if self.1.elapsed() > Duration::from_secs(2) {
+                let _ = f.flush();
+                self.1 = Instant::now();
+            }
+        }
+    }
+}
+
 pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool>, cancel: Arc<AtomicBool>, t0: Instant) -> Option<Outcome> {
     let mut all: Vec<u8> = Vec::new();
+    let mut keep = Keep::new();
     let mut ws = match open(key, lang) {
         Ok(x) => x,
         Err(e) => {
-            // no live link at all: keep recording anyway, the whole clip is sent once you stop
+            // no live link at all: keep recording anyway, the whole clip is sent once you stop.
+            // A refused key is not "offline": the backup speech service takes it at the end.
             log(&format!("deepgram connect failed: {e}"));
-            crate::pill::offline();
-            while !stop.load(Ordering::SeqCst) {
-                if let Ok(c) = audio.recv_timeout(Duration::from_millis(20)) { all.extend_from_slice(&c); }
+            if !refused(&e) {
+                crate::pill::offline();
             }
-            while let Ok(c) = audio.try_recv() { all.extend_from_slice(&c); }
+            while !stop.load(Ordering::SeqCst) {
+                if let Ok(c) = audio.recv_timeout(Duration::from_millis(20)) { keep.push(&c); all.extend_from_slice(&c); }
+            }
+            while let Ok(c) = audio.try_recv() { keep.push(&c); all.extend_from_slice(&c); }
             if cancel.load(Ordering::SeqCst) { return None; }
             return Some(Outcome { text: String::new(), audio: all, broken: true, connect_ms: t0.elapsed().as_millis(), first_words_ms: None });
         }
@@ -176,6 +202,7 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
     while !stop.load(Ordering::SeqCst) {
         match audio.recv_timeout(Duration::from_millis(20)) {
             Ok(chunk) => {
+                keep.push(&chunk);
                 all.extend_from_slice(&chunk);
                 if alive {
                     st.chunks += 1;
@@ -192,11 +219,15 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
             st.last_err = "test drop".into();
             alive = false;
             log("live link broke (test drop); still recording, reconnecting");
+            crate::pill::lost(true);
+            crate::util::sound("cancel");
         }
         if alive {
             alive = drain(&mut ws, &mut finals, &mut first, t0, &mut st, lang, &mut end);
             if !alive {
                 log(&format!("live link broke after {:.1}s ({}); still recording, reconnecting", all.len() as f32 / 32000.0, st.last_err));
+                crate::pill::lost(true);
+                crate::util::sound("cancel"); // one low tap, once
             }
         }
         // link lost while you are still talking: open a new one and pick up from the last sure words,
@@ -216,6 +247,7 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
                 }
                 st.last_err.clear();
                 alive = true;
+                crate::pill::lost(false);
                 log(&format!("live link back (try {reconnects}), resent from {base:.1}s"));
             }
         }
@@ -247,7 +279,7 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
         st.results,
         if st.last_err.is_empty() { String::new() } else { format!(", problem: {}", st.last_err) }
     ));
-    while let Ok(c) = audio.try_recv() { all.extend_from_slice(&c); }
+    while let Ok(c) = audio.try_recv() { keep.push(&c); all.extend_from_slice(&c); }
     let broken = !alive || !st.last_err.is_empty();
     Some(Outcome { text: finals.join(" "), audio: all, broken, connect_ms, first_words_ms: first })
 }
@@ -264,18 +296,99 @@ pub fn wav(pcm: &[u8]) -> Vec<u8> {
     w
 }
 
+/// Why sending a recording did not work.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Fail {
+    /// no internet
+    Offline,
+    /// the service refused the key (wrong, expired or out of credit)
+    Key,
+    /// anything else: the service is down or answered oddly
+    Other,
+}
+
+/// A refused key, from a connect error: 401 wrong, 402 out of credit, 403 not allowed.
+pub fn refused(e: &str) -> bool {
+    ["401", "402", "403"].iter().any(|c| e.contains(c))
+}
+
+fn fail_of(e: &ureq::Error) -> Fail {
+    match e {
+        ureq::Error::Status(401..=403, _) => Fail::Key,
+        ureq::Error::Status(..) => Fail::Other,
+        ureq::Error::Transport(_) => Fail::Offline,
+    }
+}
+
 /// The whole recording in one go (Deepgram's file transcription): used when the live link broke.
-pub fn transcribe_file(key: &str, lang: &str, pcm: &[u8]) -> Option<String> {
+pub fn transcribe_file(key: &str, lang: &str, pcm: &[u8]) -> Result<String, Fail> {
+    if key.is_empty() {
+        return Err(Fail::Key);
+    }
     let url = format!("https://api.deepgram.com/v1/listen?model=nova-3&language={lang}&punctuate=true&smart_format=true{}", keyterms(lang));
     let secs = 30 + pcm.len() as u64 / 32000 / 2; // generous: long clips take longer
     match ureq::post(&url).timeout(Duration::from_secs(secs)).set("Authorization", &format!("Token {key}")).set("Content-Type", "audio/wav").send_bytes(&wav(pcm)) {
         Ok(r) => {
-            let v: serde_json::Value = serde_json::from_str(&r.into_string().ok()?).ok()?;
-            Some(v["results"]["channels"][0]["alternatives"][0]["transcript"].as_str().unwrap_or("").to_string())
+            let v: serde_json::Value = r.into_string().ok().and_then(|s| serde_json::from_str(&s).ok()).ok_or(Fail::Other)?;
+            Ok(v["results"]["channels"][0]["alternatives"][0]["transcript"].as_str().unwrap_or("").to_string())
         }
         Err(e) => {
             log(&format!("file transcription failed: {e}"));
-            None
+            Err(fail_of(&e))
+        }
+    }
+}
+
+/// The backup speech service: Groq's Whisper, with the Groq key you already have.
+pub fn transcribe_backup(lang: &str, pcm: &[u8]) -> Result<String, Fail> {
+    let key = crate::util::key("groq");
+    if key.is_empty() {
+        return Err(Fail::Key);
+    }
+    let b = "----sondar-backup-7c2f";
+    let mut body = Vec::new();
+    let mut field = |name: &str, val: &str| {
+        body.extend_from_slice(format!("--{b}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{val}\r\n").as_bytes());
+    };
+    field("model", "whisper-large-v3-turbo");
+    field("response_format", "json");
+    if lang == "en" || lang == "hi" {
+        field("language", lang);
+    }
+    body.extend_from_slice(format!("--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n").as_bytes());
+    body.extend_from_slice(&wav(pcm));
+    body.extend_from_slice(format!("\r\n--{b}--\r\n").as_bytes());
+    let secs = 30 + pcm.len() as u64 / 32000 / 2;
+    match ureq::post("https://api.groq.com/openai/v1/audio/transcriptions")
+        .timeout(Duration::from_secs(secs))
+        .set("Authorization", &format!("Bearer {key}"))
+        .set("Content-Type", &format!("multipart/form-data; boundary={b}"))
+        .send_bytes(&body)
+    {
+        Ok(r) => {
+            let v: serde_json::Value = r.into_string().ok().and_then(|s| serde_json::from_str(&s).ok()).ok_or(Fail::Other)?;
+            Ok(v["text"].as_str().unwrap_or("").trim().to_string())
+        }
+        Err(e) => {
+            log(&format!("backup speech failed: {e}"));
+            Err(fail_of(&e))
+        }
+    }
+}
+
+/// Deepgram first; if it refuses the key or is down (but the internet works), the backup service.
+/// The bool says the backup was used.
+pub fn transcribe_any(lang: &str, pcm: &[u8]) -> Result<(String, bool), Fail> {
+    match transcribe_file(&crate::util::key("deepgram"), lang, pcm) {
+        Ok(t) => Ok((t, false)),
+        Err(Fail::Offline) => Err(Fail::Offline),
+        Err(why) => {
+            log(&format!("deepgram not usable ({why:?}): trying the backup speech service"));
+            match transcribe_backup(lang, pcm) {
+                Ok(t) => Ok((t, true)),
+                Err(Fail::Offline) => Err(Fail::Offline),
+                Err(_) => Err(why),
+            }
         }
     }
 }

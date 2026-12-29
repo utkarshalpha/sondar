@@ -31,6 +31,15 @@ pub fn set_recording(on: bool) {
     RECORDING.store(on, Ordering::SeqCst);
 }
 
+pub fn recording() -> bool {
+    RECORDING.load(Ordering::SeqCst)
+}
+
+/// The pill was clicked: same as Ctrl + Win (start, or finish when already talking).
+pub fn talk() {
+    send(Event::Toggle(false));
+}
+
 fn send(e: Event) {
     if let Some(tx) = TX.get() {
         if let Ok(tx) = tx.lock() {

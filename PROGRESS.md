@@ -135,3 +135,5 @@ exe              about 7.3 MB
 - The pill fades out whole (it used to shrink to a thin sliver first).
 - Paste: Sondar remembers the window you were typing in; if the Win key left the focus on the taskbar, it goes back there before pasting. The log says which window it saw.
 - History: long dictations show 3 lines with "Show all". Usage has its own tab.
+- The pill shows the moment Ctrl + Win is pressed (before the mic opens), comes in over ~50 ms and leaves over ~80 ms; "Pasted" leaves after 1.1 s.
+- Settings has an About card (version, MIT licence, Made by with a GitHub link, Report it, Copy link). The sidebar keeps only Star on GitHub and the version.

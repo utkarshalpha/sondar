@@ -598,7 +598,7 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     GdipDeleteGraphics(g);
     GdipDisposeImage(img);
     let e = ui.vis * ui.vis * (3.0 - 2.0 * ui.vis);
-    let pos = POINT { x: ui.anchor.0 - ww / 2, y: ui.anchor.1 - wh - (4.0 * sc) as i32 + ((1.0 - e) * 8.0 * sc) as i32 + m as i32 };
+    let pos = POINT { x: ui.anchor.0 - ww / 2, y: ui.anchor.1 - wh - (4.0 * sc) as i32 + ((1.0 - e) * 4.0 * sc) as i32 + m as i32 };
     let size = SIZE { cx: ww, cy: wh };
     let src = POINT { x: 0, y: 0 };
     let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: (e * 255.0) as u8, AlphaFormat: 1 };
@@ -652,7 +652,7 @@ const CARD_SECS: f32 = 6.0;
 
 fn auto_hide_after(s: &State) -> Option<f32> {
     match s {
-        State::Pasted { note: None, .. } => Some(1.4),
+        State::Pasted { note: None, .. } => Some(1.1),
         State::Pasted { .. } => Some(3.5),
         State::Cancelled => Some(1.1),
         State::Card { .. } => Some(CARD_SECS),
@@ -712,9 +712,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER => {
             UI.with(|u| {
                 if let Some(ui) = u.borrow_mut().as_mut() {
-                    // fade in/out over ~150 ms
-                    let step = 0.11;
-                    ui.vis = if ui.target > ui.vis { (ui.vis + step).min(1.0) } else { (ui.vis - step).max(0.0) };
+                    // snappy: in over ~50 ms, out over ~80 ms
+                    ui.vis = if ui.target > ui.vis { (ui.vis + 0.34).min(1.0) } else { (ui.vis - 0.2).max(0.0) };
                     // mic level, smoothed: up fast, down slow
                     let raw = (crate::audio::LEVEL.load(Ordering::Relaxed) as f32 / 9000.0).min(1.0).sqrt();
                     ui.level = if raw > ui.level { ui.level * 0.4 + raw * 0.6 } else { ui.level * 0.85 + raw * 0.15 };

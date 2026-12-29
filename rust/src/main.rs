@@ -175,6 +175,9 @@ fn begin(styled: bool) -> Result<Session, String> {
     }
     let lang = lang();
     let started = Instant::now();
+    // the pill shows the moment you press, before the mic has opened
+    let style = styled.then(|| styles::label(&styles::current()));
+    pill::show(pill::State::Listening { style });
     let (audio_tx, audio_rx) = mpsc::channel::<Vec<u8>>();
     // the socket opens while the mic already records: nothing said in the first second is lost
     let mic = audio::Mic::start(audio_tx)?;
@@ -183,8 +186,6 @@ fn begin(styled: bool) -> Result<Session, String> {
     let (s2, c2) = (stop.clone(), cancel.clone());
     let worker = thread::spawn(move || deepgram::run(&key, lang, audio_rx, s2, c2, started));
     log(&format!("listening ({lang}{})", if styled { ", style" } else { "" }));
-    let style = styled.then(|| styles::label(&styles::current()));
-    pill::show(pill::State::Listening { style });
     Ok(Session { stop, cancel, _mic: mic, worker, started, lang, styled })
 }
 

@@ -268,6 +268,7 @@ slint::slint! {
         in property <bool> cleanup-on;
         in property <string> groq-left;
         in-out property <int> open-row: -1;
+        in property <string> version;
         in property <string> dg-balance: "Checking...";
         callback set-flag(string, bool);
         callback open-url(string);
@@ -326,11 +327,8 @@ slint::slint! {
                         Nav { label: "Usage"; on: root.page == 5; clicked => { root.page = 5; } }
                         Nav { label: "Settings"; on: root.page == 4; clicked => { root.page = 4; } }
                         Rectangle {}
-                        VerticalLayout { padding-left: 12px; spacing: 2px;
-                            Text { text: "Free and open source"; font-size: 11px; color: T.sub; }
-                            Text { text: "Made by Utkarsh Tiwari"; font-size: 11px; font-weight: 600; color: T.ink; } }
-                        Rectangle { height: 4px; }
                         Nav { label: "★  Star on GitHub"; on: false; clicked => { root.star(); } }
+                        HorizontalLayout { padding-left: 15px; Text { text: "Sondar " + root.version; font-size: 11px; color: T.sub; } }
                     }
                 }
                 Rectangle {
@@ -499,9 +497,23 @@ slint::slint! {
                             }
                         }
                         Card {
-                            title: "Share Sondar";
+                            title: "About";
                             HorizontalLayout { spacing: 10px; height: 30px;
-                                Text { text: "github.com/utkarshalpha/sondar"; color: T.sub; vertical-alignment: center; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center; horizontal-stretch: 1;
+                                    Text { text: "Sondar " + root.version; font-size: 14px; font-weight: 700; color: T.ink; }
+                                    Text { text: "Free and open source, MIT licence"; font-size: 12px; color: T.sub; } }
+                            }
+                            Rectangle { height: 1px; background: T.edge; }
+                            HorizontalLayout { spacing: 10px; height: 30px;
+                                Text { text: "Made by Utkarsh Tiwari"; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center; Btn { label: "GitHub"; clicked => { root.open-url("https://github.com/utkarshalpha"); } } }
+                            }
+                            HorizontalLayout { spacing: 10px; height: 30px;
+                                Text { text: "Something not working?"; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center; Btn { label: "Report it"; clicked => { root.open-url("https://github.com/utkarshalpha/sondar/issues"); } } }
+                            }
+                            HorizontalLayout { spacing: 10px; height: 30px;
+                                Text { text: "Share Sondar with a friend"; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
                                 VerticalLayout { alignment: center; Btn { label: root.copied ? "Copied" : "Copy link"; clicked => { root.copy-link(); } } }
                             }
                         }
@@ -951,6 +963,7 @@ fn fill(app: &App) {
     app.set_history(items(all.iter().map(|e| (when(e), e.text.clone())).collect()));
     let s = crate::util::load_json("settings.json");
     show_styles(app);
+    app.set_version(env!("CARGO_PKG_VERSION").into());
     app.set_cleanup_on(s["cleanup"].as_bool().unwrap_or(true));
     app.set_groq_left(groq_left().into());
     let args: Vec<String> = std::env::args().collect();

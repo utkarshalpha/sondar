@@ -333,6 +333,8 @@ struct Ui {
     anchor: (i32, i32, f32), // centre x, bottom of the work area, scale
     buttons: Vec<(RectF, Act)>,
     level: f32,
+    /// how loud this mic gets when you talk, learned as you speak: quiet laptop mics fill the bars too
+    peak: f32,
     res: Option<Res>,
     logo: P,
     t0: Instant,
@@ -606,7 +608,8 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
                         // each bar dances at its own speed, so speech looks alive, not a pulsing block
                         let wave = 0.35 + 0.65 * ((t * [11.0, 14.5, 12.5, 16.0][b] + b as f32 * 1.7).sin()).abs();
                         let shape = [0.7, 1.0, 0.85, 0.6][b];
-                        let h = (3.0 + 17.0 * lvl * wave * shape) * sc;
+                        let idle = 1.2 * ((t * 2.2 + b as f32 * 0.9).sin() + 1.0); // a soft breath when quiet, never flat dots
+                        let h = (4.0 + idle * (1.0 - lvl) + 16.0 * lvl * wave * shape) * sc;
                         rrect(g, x + b as f32 * 4.5 * sc, cy - h / 2.0, 2.0 * sc, h, 1.0 * sc, p.bars, 0, 0.0);
                     }
                 }
@@ -791,8 +794,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         ui.vis = (ui.vis - 0.2).max(0.0);
                     }
                     // mic level, smoothed: up fast, down slow
-                    // normal talking reaches about half to full height
-                    let raw = (crate::audio::LEVEL.load(Ordering::Relaxed) as f32 / 4000.0).min(1.0).sqrt();
+                    // the bars follow your voice against your own mic's loudness, not a fixed number:
+                    // the loudest recent sound sets full height (fading over a few seconds), room noise stays below the floor
+                    let loud = crate::audio::LEVEL.load(Ordering::Relaxed) as f32;
+                    ui.peak = (ui.peak * 0.99).max(loud).max(700.0);
+                    let raw = ((loud - 120.0).max(0.0) / (ui.peak - 120.0)).min(1.0).sqrt();
                     ui.level = if raw > ui.level { ui.level * 0.2 + raw * 0.8 } else { ui.level * 0.7 + raw * 0.3 };
                     // states that leave by themselves
                     let (st, since, serial) = with(|sh| (sh.state.clone(), sh.since, sh.serial));
@@ -898,7 +904,7 @@ pub fn start() {
             inst,
             std::ptr::null(),
         );
-        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last: None };
+        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, peak: 900.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last: None };
         place(&mut ui);
         UI.with(|u| *u.borrow_mut() = Some(ui));
         HWND_PILL.store(hwnd as isize, Ordering::SeqCst);

@@ -193,15 +193,8 @@ impl Res {
             GdipCreateFont(fam, size * scale, style, 2, &mut f);
             f
         };
-        // Segoe UI Semibold reads clearly on the black pill; bold stays for titles
-        let mut semi = std::ptr::null_mut();
-        GdipCreateFontFamilyFromName(wide("Segoe UI Semibold").as_ptr(), std::ptr::null_mut(), &mut semi);
-        let reg = {
-            let mut f = std::ptr::null_mut();
-            GdipCreateFont(if semi.is_null() { fam } else { semi }, 13.5 * scale, 0, 2, &mut f);
-            f
-        };
-        let (bold, small) = (font(13.5, 1), font(12.0, 0));
+        // Segoe UI, the Windows font; pixel-fitted so it stays sharp on the black pill
+        let (reg, bold, small) = (font(13.0, 0), font(13.0, 1), font(11.5, 0));
         let mut one = std::ptr::null_mut();
         GdipCreateStringFormat(0x1000 | 0x4000 | 0x0800, 0, &mut one); // no wrap, no clip, count trailing spaces
         GdipSetStringFormatLineAlign(one, 1);
@@ -322,7 +315,7 @@ fn palette_solid() -> Pal {
     Pal { bg: 0xFF111216, edge: 0x1AFFFFFF, ink: 0xFFFFFFFF, dim: 0x8CFFFFFF, bars: 0xFF4C8DFF, ghost: 0x1FFFFFFF }
 }
 /// how wide your words may get inside the pill (logical px)
-const TICK_W: f32 = 230.0;
+const TICK_W: f32 = 165.0; // about five words
 const BLUE: u32 = 0xFF2F6BF0;
 const GREEN: u32 = 0xFF2BB673;
 const RED: u32 = 0xFFE5484D;
@@ -342,10 +335,6 @@ struct Ui {
     pal: Pal,
     /// what was on show, so it fades out whole instead of shrinking to a sliver
     last: Option<(State, String, bool, Instant)>,
-    /// how far the words have glided left, in pixels (eases towards where they should be)
-    tick_off: f32,
-    /// how the words began, to tell a new sentence from the same one growing
-    tick_head: String,
 }
 
 thread_local! {
@@ -532,12 +521,9 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     let (pw, ph) = if let Some((title, _)) = &card {
         ((29.0 + 10.0 + 22.0 + 7.0) * sc + r.width(title, 1), 36.0 * sc)
     } else {
-        ((lp + rp) * sc + widths.iter().sum::<f32>(), 34.0 * sc)
+        ((lp + rp) * sc + widths.iter().sum::<f32>(), 32.0 * sc)
     };
     let (ww, wh) = ((pw + 2.0 * m).ceil() as i32, (ph + 2.0 * m).ceil() as i32);
-    if !items.iter().any(|it| matches!(it, It::Ticker { .. })) {
-        ui.tick_off = 0.0;
-    }
 
     // ---- canvas
     let screen = GetDC(std::ptr::null_mut());
@@ -606,32 +592,17 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
                     button(g, r, ui, s, *primary, a.clone(), x, cy - 12.0 * sc, sc, p);
                 }
                 It::Ticker { s, shimmer } => {
-                    // the newest word stays at the right edge; older words glide out on the left, never jump
+                    // the newest word always at the right edge, shown the moment it is heard; older words fade out on the left
                     let tw = r.width(s, 0);
-                    let target = (w - tw).min(0.0);
-                    // a different sentence (a new dictation, or the cleaned-up text): start in place, no glide
-                    let head: String = s.chars().take(12).collect();
-                    if !s.starts_with(&ui.tick_head) || ui.tick_head.is_empty() {
-                        ui.tick_off = target;
-                    }
-                    ui.tick_head = head;
-                    // never leave the newest word cut off at the right: at most a few pixels behind, then glide
-                    let behind = 6.0 * sc;
-                    if ui.tick_off > target + behind {
-                        ui.tick_off = target + behind;
-                    }
-                    ui.tick_off += (target - ui.tick_off) * 0.35;
-                    if (target - ui.tick_off).abs() < 0.4 {
-                        ui.tick_off = target;
-                    }
+                    let off = (w - tw).min(0.0);
                     GdipSetClipRect(g, x, y0, w, ph, 0);
-                    let rect = RectF { x: x + ui.tick_off, y: y0, w: tw + 8.0 * sc, h: ph };
+                    let rect = RectF { x: x + off, y: y0, w: tw + 8.0 * sc, h: ph };
                     let brush = if *shimmer {
                         let span = w + 160.0 * sc;
                         let off = x - span + ((t * 0.9).fract() * 2.0 * span);
                         let dimc = with_alpha(p.ink, 0.45);
                         gradient(off, off + span, &[(0.0, dimc), (0.4, dimc), (0.5, p.ink), (0.6, dimc), (1.0, dimc)])
-                    } else if ui.tick_off < -0.5 {
+                    } else if off < -0.5 {
                         gradient(x, x + w, &[(0.0, with_alpha(p.ink, 0.0)), (0.14, p.ink), (1.0, p.ink)])
                     } else {
                         gradient(x, x + w, &[(0.0, p.ink), (1.0, p.ink)])
@@ -896,7 +867,7 @@ pub fn start() {
             inst,
             std::ptr::null(),
         );
-        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last: None, tick_off: 0.0, tick_head: String::new() };
+        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last: None };
         place(&mut ui);
         UI.with(|u| *u.borrow_mut() = Some(ui));
         HWND_PILL.store(hwnd as isize, Ordering::SeqCst);

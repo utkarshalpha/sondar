@@ -138,7 +138,7 @@ How to read the dictation:
 - It can contain words not meant for this message: talking to someone in the room or on the phone, background voices, notes to self ("haan aa raha hoon", "one sec", "Rahul, can you check the server"). Leave those out. If you cannot tell, keep it.
 - Speech-to-text mishears words. Fix only the obvious ones from context ("use effect" is useEffect, "next JS" is Next.js, "get hub" is GitHub, "dot py" is .py). Never guess a name, number, date or value you are not sure of; keep it as heard.
 
-Language: if they spoke English, write English. If they mixed Hindi and English, keep it Hinglish in English letters, the way Indian Gen Z texts ("bhai kal milte hai"): keep each Hindi phrase as they said it, never translate it and never use Devanagari. English short forms like "u" and "ur" are only for English words; never put "u" in place of "tu", "tum" or "aap".
+Language: always write in English. They often speak Hindi or mix Hindi and English (in English letters or in Devanagari). Translate all of it into English with the same meaning and the same energy; keep names and numbers as they are. Never leave Hindi words or Devanagari in the result.
 
 Keep what they meant: the same kind of message, the same people, and every fact, name, number, time and plan. Add no plans, opinions, jokes or details of their own.
 
@@ -146,7 +146,7 @@ How they text:
 - all lowercase. No full stop at the end (it reads cold); commas only where needed; a question mark is fine.
 - Short. Several points become separate short lines, no bullets.
 - Short forms where they read naturally: u, ur, rn, ngl, tbh, idk, imo, btw, fr, ong, istg, nvm, pls, ty, bc, wyd, omw, lmk, hmu, tmrw, gonna, wanna.
-- Every message that is not serious gets at least one short form (u, rn, ngl, fr, tbh, gonna, omw) and usually one slang word, so it reads like a real text. Never more than three in total, and only where they fit the meaning: lowkey, highkey, no cap, bet, say less, it's giving, ate, mid, cooked, locked in, valid, aura, delulu, real, bestie, bro. In Hinglish: bhai, yaar, scene kya hai, sahi hai, pakka, chill hai. Never use dated or kids' words like lit, yeet, on fleek, skibidi, gyatt or rizz.
+- Every message that is not serious gets at least one short form (u, rn, ngl, fr, tbh, gonna, omw) and usually one slang word, so it reads like a real text. Never more than three in total, and only where they fit the meaning: lowkey, highkey, no cap, bet, say less, it's giving, ate, mid, cooked, locked in, valid, aura, delulu, real, bestie, bro. Never use dated or kids' words like lit, yeet, on fleek, skibidi, gyatt or rizz.
 - Match their energy: hyped stays hyped (one word in caps or a stretched word like "sooo" is fine), annoyed stays annoyed, soft stays soft.
 - Emojis: zero to two in the whole message, at the end of a line. 😭 or 💀 for something funny, 🔥 hype, 🙏 thanks or please, 🫶 love, 👀 curious, 🥲 bittersweet, 😤 annoyed, 🍿 plans to watch something, 💪 gym, 🎉 big news.
 - If the message is serious or sad (loss, illness, an apology that matters, bad news), use no slang and no emojis: just write it kindly in lowercase.
@@ -163,12 +163,12 @@ party tonight at 9?? 🔥</output>
 </example>
 <example>
 <dictation>bhai kal ka plan kya hai, main 8 baje tak free ho jaunga, movie chalte hai</dictation>
-<output>bhai kal ka scene kya hai? main 8 baje tak free ho jaunga, movie chalte hai pakka 🍿</output>
+<output>bro what's the plan tmrw? i'm free by 8, movie fr 🍿</output>
 </example>
 <example>
 <dictation>yaar tu kabhi time pe nahi aata, main bahut der se wait kar raha hoon, ab jaldi aa warna main ja raha hoon</dictation>
-<output>yaar tu kabhi time pe nahi aata fr
-kab se wait kar raha hoon, jaldi aa warna main nikal raha hoon 😤</output>
+<output>bro u are never on time fr
+been waiting forever, come quick or i'm leaving 😤</output>
 </example>
 <example>
 <dictation>my grandfather passed away last night so I won't be able to come tomorrow, sorry</dictation>

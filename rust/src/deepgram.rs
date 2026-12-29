@@ -37,7 +37,7 @@ struct Stats {
 fn url(lang: &str) -> String {
     format!(
         "wss://api.deepgram.com/v1/listen?model=nova-3&language={lang}&encoding=linear16&sample_rate=16000&channels=1\
-         &punctuate=true&smart_format=true&interim_results=true&endpointing=300{}",
+         &punctuate=true&smart_format=true&interim_results=true&endpointing=300&diarize=true{}",
         keyterms(lang)
     )
 }
@@ -76,8 +76,46 @@ fn send(ws: &mut Ws, m: Message, st: &mut Stats) -> bool {
     }
 }
 
+/// One finished piece of speech: Deepgram's text, and each word with who said it.
+pub struct Part {
+    text: String,
+    words: Vec<(String, i64)>,
+}
+
+fn part(text: &str, words: &serde_json::Value) -> Part {
+    let words = words.as_array().map(|a| a.iter().map(|w| {
+        (w["punctuated_word"].as_str().or(w["word"].as_str()).unwrap_or("").to_string(), w["speaker"].as_i64().unwrap_or(0))
+    }).collect()).unwrap_or_default();
+    Part { text: text.to_string(), words }
+}
+
+/// Everything said, by you only: when a second voice in the room (or on a call) is clearly not the main one,
+/// its words are left out. Two people talking about equally: both kept, nothing is lost by a wrong guess.
+fn join(parts: &[Part], note: bool) -> String {
+    let mut count = std::collections::HashMap::new();
+    for (_, s) in parts.iter().flat_map(|p| p.words.iter()) {
+        *count.entry(*s).or_insert(0usize) += 1;
+    }
+    let total: usize = count.values().sum();
+    let (main, most) = count.iter().max_by_key(|(_, n)| **n).map(|(s, n)| (*s, *n)).unwrap_or((0, 0));
+    if note {
+        let mut seen: Vec<_> = count.iter().map(|(s, n)| format!("voice {s}: {n} words")).collect();
+        seen.sort();
+        log(&format!("voices heard: {}", if seen.is_empty() { "no speaker info".into() } else { seen.join(", ") }));
+    }
+    let only_me = crate::util::load_json("settings.json")["my_voice_only"].as_bool().unwrap_or(true);
+    if !only_me || count.len() < 2 || total < 8 || most * 10 < total * 6 {
+        return parts.iter().map(|p| p.text.as_str()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join(" ");
+    }
+    let mine: Vec<&str> = parts.iter().flat_map(|p| p.words.iter()).filter(|(_, s)| *s == main).map(|(w, _)| w.as_str()).collect();
+    if note && mine.len() < total {
+        log(&format!("another voice left out: kept {} of {} words", mine.len(), total));
+    }
+    mine.join(" ")
+}
+
 /// Reads all that has arrived. Returns false once the socket is closed or broken.
-fn drain(ws: &mut Ws, finals: &mut Vec<String>, first: &mut Option<u128>, t0: Instant, st: &mut Stats, lang: &str, end: &mut f64) -> bool {
+fn drain(ws: &mut Ws, finals: &mut Vec<Part>, first: &mut Option<u128>, t0: Instant, st: &mut Stats, lang: &str, end: &mut f64) -> bool {
     loop {
         match ws.read() {
             Ok(Message::Text(t)) => {
@@ -97,18 +135,19 @@ fn drain(ws: &mut Ws, finals: &mut Vec<String>, first: &mut Option<u128>, t0: In
                 let fin = v["is_final"].as_bool() == Some(true);
                 if fin {
                     if !words.is_empty() {
-                        finals.push(words.to_string());
+                        finals.push(part(words, &v["channel"]["alternatives"][0]["words"]));
                     }
                     *end = v["start"].as_f64().unwrap_or(0.0) + v["duration"].as_f64().unwrap_or(0.0);
                 }
-                // everything said so far, so the start never moves; only the still-changing tail can change.
-                // The caption above the pill scrolls a whole line at a time.
-                let mut shown: Vec<&str> = finals.iter().map(|s| s.as_str()).collect();
+                // the pill shows about five words: send it only the last few, so a long dictation never slows it down
+                let mut line = join(finals, false);
                 if !fin && !words.is_empty() {
-                    shown.push(words);
+                    line.push(' ');
+                    line.push_str(words);
                 }
-                let line = shown.join(" ");
-                crate::pill::live(&if lang == "hi" { crate::hinglish::hinglish(&line) } else { line });
+                let all: Vec<&str> = line.split_whitespace().collect();
+                let tail = all[all.len().saturating_sub(16)..].join(" ");
+                crate::pill::live(&if lang == "hi" { crate::hinglish::hinglish(&tail) } else { tail });
             }
             Ok(Message::Close(c)) => {
                 if let Some(c) = c {
@@ -248,7 +287,7 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
     ));
     while let Ok(c) = audio.try_recv() { all.extend_from_slice(&c); }
     let broken = !alive || !st.last_err.is_empty();
-    Some(Outcome { text: finals.join(" "), audio: all, broken, connect_ms, first_words_ms: first })
+    Some(Outcome { text: join(&finals, true), audio: all, broken, connect_ms, first_words_ms: first })
 }
 
 /// A 16 kHz mono 16-bit WAV file around raw audio.
@@ -265,12 +304,13 @@ pub fn wav(pcm: &[u8]) -> Vec<u8> {
 
 /// The whole recording in one go (Deepgram's file transcription): used when the live link broke.
 pub fn transcribe_file(key: &str, lang: &str, pcm: &[u8]) -> Option<String> {
-    let url = format!("https://api.deepgram.com/v1/listen?model=nova-3&language={lang}&punctuate=true&smart_format=true{}", keyterms(lang));
+    let url = format!("https://api.deepgram.com/v1/listen?model=nova-3&language={lang}&punctuate=true&smart_format=true&diarize=true{}", keyterms(lang));
     let secs = 30 + pcm.len() as u64 / 32000 / 2; // generous: long clips take longer
     match ureq::post(&url).timeout(Duration::from_secs(secs)).set("Authorization", &format!("Token {key}")).set("Content-Type", "audio/wav").send_bytes(&wav(pcm)) {
         Ok(r) => {
             let v: serde_json::Value = serde_json::from_str(&r.into_string().ok()?).ok()?;
-            Some(v["results"]["channels"][0]["alternatives"][0]["transcript"].as_str().unwrap_or("").to_string())
+            let alt = &v["results"]["channels"][0]["alternatives"][0];
+            Some(join(&[part(alt["transcript"].as_str().unwrap_or(""), &alt["words"])], true))
         }
         Err(e) => {
             log(&format!("file transcription failed: {e}"));

@@ -31,6 +31,7 @@ fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str, secs: u64
         "messages": [{"role": "system", "content": system}, {"role": "user", "content": format!("<dictation>{text}</dictation>")}],
         "temperature": 0,
         "reasoning_effort": effort,
+        "max_completion_tokens": 3000, // a cap, so a model stuck thinking cannot use up the free minute's allowance
     });
     let r = ureq::post("https://api.groq.com/openai/v1/chat/completions")
         .timeout(Duration::from_secs(secs))
@@ -47,6 +48,9 @@ fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str, secs: u64
             }
             let v: serde_json::Value = resp.into_string().ok().and_then(|s| serde_json::from_str(&s).ok()).ok_or(0u16)?;
             let out = v["choices"][0]["message"]["content"].as_str().unwrap_or("").trim().to_string();
+            if out.is_empty() {
+                log(&format!("{model} gave an empty answer (finish: {})", v["choices"][0]["finish_reason"].as_str().unwrap_or("?")));
+            }
             let out = out.trim_start_matches("<dictation>").trim_end_matches("</dictation>").trim().to_string();
             Ok(out.lines().map(str::trim_end).collect::<Vec<_>>().join("\n"))
         }
@@ -145,6 +149,7 @@ pub fn rewrite(text: &str, lang: &str, mode: &str) -> String {
     if mode.starts_with("u:") && mine.is_none() {
         return cleanup(text, lang); // the style was removed: Clean
     }
+    let built_in = mine.is_none();
     let custom_base;
     let (base, mut times, extra) = match mode {
         "prompt" => (crate::styles::PROMPT, 3.0, 400.0),
@@ -166,12 +171,18 @@ pub fn rewrite(text: &str, lang: &str, mode: &str) -> String {
         times += 1.0;
         prompt.push_str(MIXED_NOTE);
     }
-    for model in MODELS {
-        match ask(&key, model, &prompt, &plain, "medium", 15) {
+    // the main model thinks a little; the backup model thinks briefly (thinking longer, it went round in circles and answered nothing)
+    let tries: Vec<(&str, &str)> = vec![(MODELS[0], "medium"), (MODELS[0], "low"), (MODELS[1], "low")];
+    let mut i = 0;
+    while i < tries.len() {
+        let (model, effort) = tries[i];
+        i += 1;
+        match ask(&key, model, &prompt, &plain, effort, 15) {
             Ok(out) if !out.is_empty() && !out.contains("```") && (out.chars().count() as f64) < plain.chars().count() as f64 * times + extra => {
                 let out = out.replace("**", "");
-                return if lang == "hi" && mode == "genz" { hinglish(&out) } else { out };
+                return out;
             }
+            Ok(out) if out.is_empty() && effort == "medium" => continue, // the same model again, thinking less
             Ok(out) => {
                 log(&format!("{mode} rejected: {}", out.chars().take(200).collect::<String>()));
                 break;
@@ -179,6 +190,9 @@ pub fn rewrite(text: &str, lang: &str, mode: &str) -> String {
             Err(429) => {
                 log(&format!("groq limit reached on {model}"));
                 ON_BACKUP.store(true, std::sync::atomic::Ordering::Relaxed);
+                if model == MODELS[0] && effort == "medium" {
+                    i += 1; // this model is full: straight to the backup
+                }
                 continue;
             }
             Err(_) => break,

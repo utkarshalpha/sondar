@@ -115,6 +115,22 @@ pub fn log(msg: &str) {
 }
 
 /// Private memory of this process, in MB (what Task Manager calls "memory").
+/// Private memory of another process, in MB (0 if it cannot be read).
+pub fn process_mb(pid: u32) -> u64 {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() { return 0; }
+        let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+        c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let ok = GetProcessMemoryInfo(h, &mut c as *mut _ as *mut _, c.cb) != 0;
+        CloseHandle(h);
+        if ok { (c.PrivateUsage / (1024 * 1024)) as u64 } else { 0 }
+    }
+}
+
 pub fn memory_mb() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;

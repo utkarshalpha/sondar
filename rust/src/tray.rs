@@ -41,7 +41,7 @@ pub fn open_dashboard() {
         }
     }
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::process::Command::new(exe).arg("--dashboard").spawn();
+        let _ = std::process::Command::new(exe).args(["--dashboard", "--bg", &std::process::id().to_string()]).spawn();
     }
 }
 

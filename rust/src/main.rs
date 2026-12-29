@@ -235,7 +235,7 @@ fn finish(s: Session) {
     } else {
         paste::copy(&text);
         log("nowhere to paste: showed the card");
-        pill::show(pill::State::Card { title: "Not pasted. Copied to clipboard.".into(), text: text.clone() });
+        pill::show(pill::State::Card { title: "Copied. Press Ctrl + V to paste.".into(), text: text.clone() });
     }
     history::remember(&text);
     history::add_usage(stopped.duration_since(s.started).as_secs_f32());
@@ -273,7 +273,7 @@ pub fn retry_unsent(path: &str) {
             history::remember(&text);
             let _ = std::fs::remove_file(path);
             log("unsent recording sent");
-            pill::show(pill::State::Card { title: "Sent. Copied to clipboard.".into(), text });
+            pill::show(pill::State::Card { title: "Sent and copied. Press Ctrl + V.".into(), text });
         }
         Some(_) => {
             let _ = std::fs::remove_file(path);
@@ -309,7 +309,7 @@ fn pill_demo() {
     wait();
     pill::show(State::Pasted { words: 12, note: None });
     wait();
-    pill::show(State::Card { title: "Not pasted. Copied to clipboard.".into(), text: "Kal ki meeting mein thoda late ho jaunga, please text bhej dena before 5 baje aur Rahul ko bhi bata dena.".into() });
+    pill::show(State::Card { title: "Copied. Press Ctrl + V to paste.".into(), text: "Kal ki meeting mein thoda late ho jaunga, please text bhej dena before 5 baje aur Rahul ko bhi bata dena.".into() });
     wait();
     pill::notice(Icon::Err, "No internet.", "Recording saved.", Some(("Retry", Act::Retry(String::new()))), 20);
     wait();

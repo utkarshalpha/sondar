@@ -143,6 +143,7 @@ extern "system" {
     fn GdipSetPenEndCap(p: P, cap: i32) -> i32;
     fn GdipDrawPath(g: P, pen: P, p: P) -> i32;
     fn GdipDrawLine(g: P, pen: P, x1: f32, y1: f32, x2: f32, y2: f32) -> i32;
+    fn GdipDrawArc(g: P, pen: P, x: f32, y: f32, w: f32, h: f32, start: f32, sweep: f32) -> i32;
     fn GdipDeletePen(p: P) -> i32;
     fn GdipCreateFontFamilyFromName(name: *const u16, coll: P, out: *mut P) -> i32;
     fn GdipCreateFont(fam: P, size: f32, style: i32, unit: i32, out: *mut P) -> i32;
@@ -486,10 +487,8 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
         widths.push(w);
         texts.push(tx);
     }
-    let (pw, ph) = if let Some((_, body)) = &card {
-        let w = 400.0 * sc;
-        let th = r.wrapped_height(body, w - 28.0 * sc).min(96.0 * sc);
-        (w, (14.0 + 22.0 + 8.0 + 12.0 + 26.0 + 14.0) * sc + th)
+    let (pw, ph) = if let Some((title, _)) = &card {
+        ((29.0 + 10.0 + 22.0 + 7.0) * sc + r.width(title, 1), 36.0 * sc)
     } else {
         ((lp + rp) * sc + widths.iter().sum::<f32>(), 32.0 * sc)
     };
@@ -516,23 +515,36 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     for i in 0..6 {
         let f = i as f32;
         let a = (0.045 * (1.0 - f / 6.0) * 255.0) as u32;
-        rrect(g, x0 - f * 1.4 * sc, y0 - f * 1.0 * sc + 3.0 * sc, pw + f * 2.8 * sc, ph + f * 2.0 * sc, if card.is_some() { 12.0 * sc + f * 1.4 * sc } else { ph / 2.0 + f * 1.4 * sc }, a << 24, 0, 0.0);
+        rrect(g, x0 - f * 1.4 * sc, y0 - f * 1.0 * sc + 3.0 * sc, pw + f * 2.8 * sc, ph + f * 2.0 * sc, ph / 2.0 + f * 1.4 * sc, a << 24, 0, 0.0);
     }
-    let radius = if card.is_some() { 12.0 * sc } else { ph / 2.0 };
+    let radius = ph / 2.0;
     rrect(g, x0, y0, pw, ph, radius, p.bg, p.edge, 1.0 * sc);
 
-    if let Some((title, body)) = card {
-        // ---- the card: nowhere to paste, the words wait here and on the clipboard
-        let (cx, cy) = (x0 + 14.0 * sc, y0 + 14.0 * sc);
-        draw_icon(g, r, Icon::Warn, cx, cy + 7.5 * sc, sc);
-        text(g, &title, r.bold, r.one, RectF { x: cx + 14.0 * sc, y: cy, w: 300.0 * sc, h: 22.0 * sc }, p.ink);
-        let cw = r.width("Close", 1) + 18.0 * sc;
-        button(g, r, ui, "Close", false, Act::Close, x0 + pw - 10.0 * sc - cw, cy - 2.0 * sc, sc, p);
-        let th = r.wrapped_height(&body, pw - 28.0 * sc).min(96.0 * sc);
-        text(g, &body, r.reg, r.wrap, RectF { x: cx, y: cy + 30.0 * sc, w: pw - 28.0 * sc, h: th + 2.0 }, with_alpha(p.ink, 0.9));
-        let by = cy + 30.0 * sc + th + 12.0 * sc;
-        let w1 = button(g, r, ui, "Copy", true, Act::CopyAgain(body.clone()), cx, by, sc, p);
-        button(g, r, ui, "History", false, Act::History, cx + w1 + 6.0 * sc, by, sc, p);
+    if let Some((title, _)) = card {
+        // ---- copied: one small row that says so and leaves by itself; the ring round the X is the time left
+        let cy = y0 + ph / 2.0;
+        draw_icon(g, r, Icon::Ok, x0 + 14.0 * sc, cy - 3.5 * sc, sc);
+        text(g, &title, r.bold, r.one, RectF { x: x0 + 29.0 * sc, y: y0, w: pw, h: ph }, p.ink);
+        let d = 22.0 * sc;
+        let (bx, by) = (x0 + pw - 7.0 * sc - d, cy - d / 2.0);
+        let left = (1.0 - since.elapsed().as_secs_f32() / CARD_SECS).clamp(0.0, 1.0);
+        let mut pen = std::ptr::null_mut();
+        GdipCreatePen1(p.ghost, 2.0 * sc, 2, &mut pen);
+        GdipDrawArc(g, pen, bx + sc, by + sc, d - 2.0 * sc, d - 2.0 * sc, 0.0, 360.0);
+        GdipDeletePen(pen);
+        GdipCreatePen1(BLUE, 2.0 * sc, 2, &mut pen);
+        GdipSetPenStartCap(pen, 2);
+        GdipSetPenEndCap(pen, 2);
+        if left > 0.0 {
+            GdipDrawArc(g, pen, bx + sc, by + sc, d - 2.0 * sc, d - 2.0 * sc, -90.0, 360.0 * left);
+        }
+        GdipDeletePen(pen);
+        GdipCreatePen1(with_alpha(p.ink, 0.75), 1.5 * sc, 2, &mut pen);
+        let (mx, my, k) = (bx + d / 2.0, cy, 3.5 * sc);
+        GdipDrawLine(g, pen, mx - k, my - k, mx + k, my + k);
+        GdipDrawLine(g, pen, mx - k, my + k, mx + k, my - k);
+        GdipDeletePen(pen);
+        ui.buttons.push((RectF { x: bx, y: by, w: d, h: d }, Act::Close));
     } else {
         // ---- one row
         let mut x = x0 + lp * sc;
@@ -637,11 +649,15 @@ fn place(ui: &mut Ui) {
     }
 }
 
+/// How long the "copied" row stays before it closes by itself.
+const CARD_SECS: f32 = 6.0;
+
 fn auto_hide_after(s: &State) -> Option<f32> {
     match s {
         State::Pasted { note: None, .. } => Some(1.4),
         State::Pasted { .. } => Some(3.5),
         State::Cancelled => Some(1.1),
+        State::Card { .. } => Some(CARD_SECS),
         State::Notice { secs, .. } => Some(*secs as f32),
         _ => None,
     }
@@ -718,7 +734,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     let drawn = paint(hwnd, ui);
-                    let animating = matches!(st, State::Listening { .. } | State::Writing);
+                    let animating = matches!(st, State::Listening { .. } | State::Writing | State::Card { .. });
                     if ui.vis <= 0.0 && ui.target <= 0.0 || !drawn {
                         ShowWindow(hwnd, SW_HIDE);
                         KillTimer(hwnd, 1);

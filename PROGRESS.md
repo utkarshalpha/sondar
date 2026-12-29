@@ -104,3 +104,11 @@ exe              about 7.3 MB
 - Styles: Clean card says "Ctrl + Win" instead of "Always on". Prompt style follows the current Opus 5.6 prompting guide (goal and reason first, natural sentences, asks for the agent's plan first when the speaker is unsure). Gen Z uses today's slang and keeps Hinglish as spoken. New Custom style: describe how it should sound, save, and Ctrl + Shift + Win writes that way.
 - Invite a friend page removed; a "Share Sondar" row with Copy link sits at the end of Settings. Dictionary says what it is for.
 - Logo is now "Wave": one blue voice wave, no box. A bolder line is drawn for the 16 to 24 px tray sizes.
+
+## 2026-12-29 (late night)
+- Home leads with what Sondar is for: the banner shows "You say" next to "Sondar writes" (clean-up is always on). It also shows how much memory the background app is using, read live from Windows, next to the usual size of apps built on a browser engine.
+- Styles: the Clean card is gone (it was never a choice). Formal, Prompt, Gen Z and Custom sit in two rows.
+- The side menu ends with "Free and open source / Made by Utkarsh Tiwari" and a Star on GitHub link.
+- The dashboard opens at 900 x 620.
+- When there is nowhere to paste, Sondar no longer shows a big card. A small row says "Copied. Press Ctrl + V to paste.", a blue ring round its X counts down, and it closes after 6 seconds. The words are in History too.
+- Logo is now the zigzag mark (studio set 04), exactly as drawn, in the app blue #2F6BF0, with no box.

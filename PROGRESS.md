@@ -112,3 +112,15 @@ exe              about 7.3 MB
 - The dashboard opens at 900 x 620.
 - When there is nowhere to paste, Sondar no longer shows a big card. A small row says "Copied. Press Ctrl + V to paste.", a blue ring round its X counts down, and it closes after 6 seconds. The words are in History too.
 - Logo is now the zigzag mark (studio set 04), exactly as drawn, in the app blue #2F6BF0, with no box.
+
+## 2026-12-29 (early morning)
+- Styles page is one even list: Formal, Prompt, Gen Z, then your own styles. Each row shows who it is for and a "You say / Sondar writes" example.
+- "Custom" is gone. You create your own styles like profiles: a name and how it should sound. Each one then shows by its name on Styles, in the Home banner and in the pill. You can edit or delete it, and keep up to 6. An old custom text moves over as "My style".
+- Home rebuilt: the banner holds the three shortcuts and a "Running · N MB" chip; "This week" sits next to a "Writing style" card with a Change style button.
+- Formal is office mode: always English (Hindi is translated), anger and swearing become calm, courteous requests, nothing is invented, no blame or threats.
+- Prompt: short requests stay short; long ones are sorted into Context / What to do / Leave alone / Done when / Questions, with a request for the agent's plan first. It never adds a reason or a check you did not say, and it asks for polish on design work.
+- Gen Z: lowercase, no full stop, one or two short forms or slang words, no dated words, Hinglish kept as spoken, no slang or emoji when the message is serious.
+- Clean (Ctrl + Win) still keeps the language you spoke.
+- The Groq key is described as needed, not optional.
+- Settings that start with a BOM (saved from Notepad) are read correctly.
+- Found: Groq's free plan allows 100 requests a day on the main model; after that Sondar uses the smaller one.

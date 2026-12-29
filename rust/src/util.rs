@@ -9,7 +9,7 @@ pub fn home() -> PathBuf {
 pub fn load_json(name: &str) -> serde_json::Value {
     std::fs::read_to_string(home().join(name))
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()) // a BOM from Notepad is fine
         .unwrap_or(serde_json::Value::Null)
 }
 

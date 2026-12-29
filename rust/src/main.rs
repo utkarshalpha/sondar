@@ -159,12 +159,7 @@ fn begin(styled: bool) -> Result<Session, String> {
     let (s2, c2) = (stop.clone(), cancel.clone());
     let worker = thread::spawn(move || deepgram::run(&key, lang, audio_rx, s2, c2, started));
     log(&format!("listening ({lang}{})", if styled { ", style" } else { "" }));
-    let style = styled.then(|| match util::load_json("settings.json")["mode"].as_str().unwrap_or("formal") {
-        "prompt" => "Prompt".to_string(),
-        "genz" => "Gen Z".to_string(),
-        "custom" => "Custom".to_string(),
-        _ => "Formal".to_string(),
-    });
+    let style = styled.then(|| styles::label(&styles::current()));
     pill::show(pill::State::Listening { style });
     Ok(Session { stop, cancel, _mic: mic, worker, started, lang, styled })
 }
@@ -209,7 +204,7 @@ fn finish(s: Session) {
     let text = if text.is_empty() {
         text
     } else if s.styled {
-        let mode = util::load_json("settings.json")["mode"].as_str().unwrap_or("formal").to_string();
+        let mode = styles::current();
         polish::rewrite(&text, s.lang, &mode)
     } else {
         polish::cleanup(&text, s.lang)

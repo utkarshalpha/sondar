@@ -69,7 +69,7 @@ pub fn cleanup(text: &str, lang: &str) -> String {
     BUSY.store(false, std::sync::atomic::Ordering::Relaxed);
     let roman = lang == "hi";
     let plain = if roman { hinglish(text) } else { text.to_string() };
-    let key = crate::util::load_json("keys.json")["groq"].as_str().unwrap_or("").trim().to_string();
+    let key = crate::util::key("groq");
     if key.is_empty() || plain.split_whitespace().count() <= 2 {
         return plain;
     }
@@ -105,7 +105,7 @@ pub fn rewrite(text: &str, lang: &str, mode: &str) -> String {
         "genz" => (crate::styles::GENZ, 2.0, 120.0),
         _ => (crate::styles::FORMAL, 2.0, 160.0),
     };
-    let key = crate::util::load_json("keys.json")["groq"].as_str().unwrap_or("").trim().to_string();
+    let key = crate::util::key("groq");
     let plain = if lang == "hi" { hinglish(text) } else { text.to_string() };
     if key.is_empty() || plain.split_whitespace().count() <= 2 {
         return cleanup(text, lang);

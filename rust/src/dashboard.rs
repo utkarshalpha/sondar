@@ -70,7 +70,7 @@ slint::slint! {
         background: on ? T.navon : (ta.has-hover ? T.navhover : transparent);
         animate background { duration: 120ms; }
         ta := TouchArea { clicked => { root.clicked(); } }
-        Text { x: 12px; height: parent.height; text: label; font-size: 14px; color: T.ink; font-weight: on ? 700 : 600; vertical-alignment: center; }
+        Text { x: 12px; height: parent.height; text: label; font-size: 14px; color: T.ink; font-weight: 600; vertical-alignment: center; }
     }
     component Btn inherits Rectangle {
         in property <string> label;
@@ -89,7 +89,7 @@ slint::slint! {
         border-width: 1px; border-color: T.edge;
         VerticalLayout {
             padding: 14px; spacing: 9px; alignment: start;
-            HorizontalLayout {
+            if title != "" || action != "": HorizontalLayout {
                 height: 26px;
                 Text { text: title; font-size: 17px; font-weight: 700; color: T.ink; vertical-alignment: center; }
                 if action != "": Btn { label: action; clicked => { root.act(); } }
@@ -144,6 +144,35 @@ slint::slint! {
         }
     }
 
+    component KeyBox inherits VerticalLayout {
+        in property <string> name;
+        in property <string> what;
+        in property <string> saved;
+        in property <string> msg;
+        in property <bool> ok;
+        in-out property <string> draft;
+        callback save();
+        callback get();
+        spacing: 8px;
+        HorizontalLayout { spacing: 8px; height: 24px;
+            Text { text: name; font-size: 14px; font-weight: 700; color: T.ink; vertical-alignment: center; }
+            Text { text: saved == "" ? "Not added yet" : "Saved:  " + saved; font-size: 12.5px; color: saved == "" ? #E5484D : T.sub; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            VerticalLayout { alignment: center; Btn { label: "Get a free key"; clicked => { root.get(); } } }
+        }
+        Text { text: what; font-size: 12px; color: T.sub; wrap: word-wrap; }
+        HorizontalLayout { spacing: 8px; height: 38px;
+            Rectangle { border-radius: 9px; background: T.chip; border-width: ki.has-focus ? 2px : 1px; border-color: ki.has-focus ? T.blue : T.edge;
+                TouchArea { clicked => { ki.focus(); } }
+                ki := TextInput { x: 12px; width: parent.width - 24px; height: parent.height; vertical-alignment: center; single-line: true; input-type: password;
+                    text <=> root.draft; font-size: 13.5px; color: T.ink; accepted => { root.save(); } }
+                if root.draft == "": Text { x: 13px; height: parent.height; vertical-alignment: center; text: saved == "" ? "Paste your key here (Ctrl + V)" : "Paste a new key to replace it"; color: T.sub; }
+            }
+            Rectangle { width: 96px; border-radius: 9px; background: root.draft == "" ? T.chip : (sb.has-hover ? #2559D9 : T.blue);
+                sb := TouchArea { clicked => { root.save(); } }
+                Text { text: "Save"; color: root.draft == "" ? T.sub : #ffffff; font-weight: 700; } }
+        }
+        if msg != "": Text { text: msg; font-size: 12px; font-weight: 600; color: ok ? #2BB673 : #E5484D; wrap: word-wrap; }
+    }
     component Example inherits Rectangle {
         in property <string> name;
         in property <string> keys;
@@ -153,21 +182,21 @@ slint::slint! {
         in property <bool> fixed;
         callback clicked;
         preferred-width: 100px; horizontal-stretch: 1; // the two cards of a row share the width evenly
-        background: fixed ? T.blue : (ta.has-hover ? T.chiphover : T.card);
-        border-radius: 12px; border-width: on ? 2px : 1px; border-color: on ? T.blue : (fixed ? T.blue : T.edge);
+        background: ta.has-hover && !fixed ? T.chiphover : T.card;
+        border-radius: 12px; border-width: on ? 2px : 1px; border-color: on ? T.blue : T.edge;
         animate background { duration: 120ms; }
         ta := TouchArea { clicked => { if (!root.fixed) { root.clicked(); } } }
         VerticalLayout { padding: 16px; spacing: 7px; alignment: start;
             HorizontalLayout {
-                Text { text: name; font-size: 17px; font-weight: 700; color: fixed ? #ffffff : T.ink; }
-                Text { text: fixed ? keys : (on ? "✓  In use" : "Use this"); horizontal-alignment: right; vertical-alignment: center; font-size: 12px; font-weight: 700; color: fixed ? #ffffffd0 : (on ? T.blue : T.sub); }
+                Text { text: name; font-size: 17px; font-weight: 700; color: T.ink; }
+                Text { text: fixed ? keys : (on ? "✓  In use" : "Use this"); horizontal-alignment: right; vertical-alignment: center; font-size: 12px; font-weight: 700; color: on ? T.blue : T.sub; }
             }
             Rectangle { height: 2px; }
-            Text { text: "YOU SAY"; font-size: 10px; font-weight: 700; color: fixed ? #ffffffa0 : T.sub; }
-            Text { text: "“" + said + "”"; wrap: word-wrap; font-size: 13px; color: fixed ? #ffffffd8 : T.sub; }
+            Text { text: "You say"; font-size: 11px; font-weight: 700; color: T.sub; }
+            Text { text: "“" + said + "”"; wrap: word-wrap; font-size: 13px; color: T.sub; }
             Rectangle { height: 2px; }
-            Text { text: "SONDAR WRITES"; font-size: 10px; font-weight: 700; color: fixed ? #ffffffa0 : T.sub; }
-            Text { text: wrote; wrap: word-wrap; font-size: 13.5px; font-weight: 600; color: fixed ? #ffffff : T.ink; }
+            Text { text: "Sondar writes"; font-size: 11px; font-weight: 700; color: T.sub; }
+            Text { text: wrote; wrap: word-wrap; font-size: 13.5px; font-weight: 600; color: T.ink; }
         }
     }
 
@@ -176,16 +205,11 @@ slint::slint! {
         in property <int> hover;      // 1 minimize, 2 maximize, 3 close (set by the window code)
         in property <int> pressed;
         in property <bool> is-max;
-        in property <string> name;
-        in property <string> initial;
-        in property <string> last;
         in property <[float]> bars;
         in property <[string]> bar-labels;
         in property <[string]> days;
         in property <string> week-words;
-        in property <string> today-words;
         in property <string> saved;
-        in property <string> month;
         in property <string> mode;
         in property <[Item]> recent;
         in property <[Item]> history;
@@ -201,6 +225,16 @@ slint::slint! {
         callback add-word();
         callback remove-word(int);
         callback copy-link();
+        in property <string> dg-saved;
+        in property <string> groq-saved;
+        in-out property <string> dg-draft;
+        in-out property <string> groq-draft;
+        in property <string> dg-msg;
+        in property <string> groq-msg;
+        in property <bool> dg-ok;
+        in property <bool> groq-ok;
+        callback save-key(string);
+        callback get-key(string);
         background: transparent;
         default-font-family: "Segoe UI";
         Rectangle { background: T.base; }
@@ -228,12 +262,6 @@ slint::slint! {
                         Nav { label: "Settings"; on: root.page == 4; clicked => { root.page = 4; } }
                         Nav { label: "Invite a friend"; on: root.page == 5; clicked => { root.page = 5; } }
                         Rectangle {}
-                        Text { text: root.month; font-size: 11px; color: T.sub; wrap: word-wrap; }
-                        HorizontalLayout { height: 36px; spacing: 8px;
-                            VerticalLayout { alignment: center; Rectangle { width: 24px; height: 24px; border-radius: 12px; background: T.blue;
-                                Text { text: root.initial; color: white; font-size: 11px; font-weight: 700; } } }
-                            Text { text: root.name; vertical-alignment: center; color: T.ink; font-weight: 600; }
-                        }
                     }
                 }
                 Rectangle {
@@ -247,21 +275,13 @@ slint::slint! {
                                 border-radius: 12px; background: T.hero;
                                 VerticalLayout {
                                     padding: 20px; spacing: 10px;
-                                    Text { text: "Hello " + root.name; font-size: 13px; font-weight: 600; color: #ffffffcc; }
                                     HorizontalLayout { spacing: 8px; alignment: start; height: 34px;
                                         Text { text: "Press"; font-size: 24px; font-weight: 700; color: white; vertical-alignment: center; }
                                         VerticalLayout { alignment: center; Key { t: "Ctrl"; } }
                                         VerticalLayout { alignment: center; Key { t: "Win"; } }
                                         Text { text: "and talk."; font-size: 24px; font-weight: 700; color: white; vertical-alignment: center; }
                                     }
-                                    Text { text: "Press them again to paste where your cursor is. Esc cancels."; font-size: 13px; color: #ffffffd0; wrap: word-wrap; }
-                                    if root.last != "": HorizontalLayout { alignment: start; height: 30px;
-                                        Rectangle { width: min(hv.width - 68px, lt.preferred-width + 76px); border-radius: 15px; background: #ffffff;
-                                            HorizontalLayout { padding-left: 12px; padding-right: 14px; spacing: 8px;
-                                                Text { text: "Last"; font-size: 11px; font-weight: 700; color: T.blue; vertical-alignment: center; }
-                                                lt := Text { text: root.last; vertical-alignment: center; color: #0B1226; overflow: elide; }
-                                            } }
-                                    }
+                                    Text { text: "Press them again to paste where your cursor is."; font-size: 13px; color: #ffffffd0; wrap: word-wrap; }
                                 }
                             }
                             HorizontalLayout {
@@ -272,7 +292,7 @@ slint::slint! {
                                         Text { text: root.week-words; font-size: 22px; font-weight: 700; color: T.ink; vertical-alignment: bottom; }
                                         Text { text: "words"; font-size: 13px; color: T.sub; vertical-alignment: bottom; }
                                     }
-                                    Text { text: root.today-words + " today  ·  " + root.saved + " of typing saved"; font-size: 12px; color: T.sub; overflow: elide; }
+                                    Text { text: root.saved + " of typing saved"; font-size: 12px; color: T.sub; overflow: elide; }
                                     HorizontalLayout {
                                         spacing: 6px; height: 112px;
                                         for h[i] in root.bars: VerticalLayout {
@@ -317,15 +337,15 @@ slint::slint! {
                     if root.page == 1: VerticalLayout {
                         padding: 14px; spacing: 10px;
                         Text { text: "History"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Everything you said, newest first. Kept on this PC only."; color: T.sub; }
+                        Text { text: "Kept on this PC only."; color: T.sub; }
                         f := Flickable {
                             content-height: col.preferred-height;
                             col := VerticalLayout {
-                                width: f.width - 4px; spacing: 8px; alignment: start;
+                                width: f.width - 4px; spacing: 0px; alignment: start;
                                 if root.history.length == 0: Text { text: "Nothing yet. Press Ctrl + Win anywhere and talk."; color: T.sub; }
-                                for h[i] in root.history: Rectangle {
-                                    background: T.card; border-radius: 10px; border-width: 1px; border-color: T.edge;
-                                    HorizontalLayout { padding: 12px; spacing: 12px;
+                                for h[i] in root.history: VerticalLayout {
+                                    if i > 0: Rectangle { height: 1px; background: T.edge; }
+                                    HorizontalLayout { padding-top: 10px; padding-bottom: 10px; padding-right: 4px; spacing: 12px;
                                         Text { text: h.when; width: 96px; color: T.sub; font-size: 12px; font-weight: 600; }
                                         Text { text: h.text; font-size: 13.5px; color: T.ink; wrap: word-wrap; }
                                         VerticalLayout { alignment: start; Btn { label: "Copy"; clicked => { root.copy(i); } } }
@@ -335,12 +355,25 @@ slint::slint! {
                         }
                     }
                     // Settings
-                    if root.page == 4: VerticalLayout {
+                    if root.page == 4: sf := Flickable {
+                        content-height: sv.preferred-height;
+                        sv := VerticalLayout { width: sf.width;
                         padding: 14px; spacing: 12px; alignment: start;
                         Text { text: "Settings"; font-size: 24px; font-weight: 700; color: T.ink; }
                         Card {
+                            title: "Keys";
+                            Text { text: "Sondar uses your own keys. They are saved only on this PC."; color: T.sub; font-size: 12.5px; wrap: word-wrap; }
+                            KeyBox { name: "Deepgram"; what: "Turns your voice into text. A new account gets free credit, enough for many hours of talking.";
+                                saved: root.dg-saved; msg: root.dg-msg; ok: root.dg-ok; draft <=> root.dg-draft;
+                                save => { root.save-key("deepgram"); } get => { root.get-key("deepgram"); } }
+                            Rectangle { height: 1px; background: T.edge; }
+                            KeyBox { name: "Groq"; what: "Optional. Cleans up what you said and writes the styles. Without it, words are pasted exactly as spoken.";
+                                saved: root.groq-saved; msg: root.groq-msg; ok: root.groq-ok; draft <=> root.groq-draft;
+                                save => { root.save-key("groq"); } get => { root.get-key("groq"); } }
+                        }
+                        Card {
                             title: "Look";
-                            Text { text: "Glass: how much of what is behind Sondar shows through"; color: T.sub; font-size: 12.5px; }
+                            Text { text: "How much of what is behind Sondar shows through"; color: T.sub; font-size: 12.5px; }
                             HorizontalLayout { spacing: 8px; alignment: start;
                                 for g[i] in ["Clear", "Light", "Balanced", "Frosted"]: Rectangle {
                                     width: 104px; height: 36px; border-radius: 9px;
@@ -349,7 +382,7 @@ slint::slint! {
                                     Text { text: g; font-weight: 700; color: root.glass == i ? #ffffff : T.ink; }
                                 }
                             }
-                            Text { text: "Light or dark follows your Windows setting. The pill uses the same glass."; color: T.sub; font-size: 11.5px; }
+                            Text { text: "Light or dark follows Windows."; color: T.sub; font-size: 11.5px; }
                         }
                         Card {
                             title: "Setup";
@@ -359,13 +392,14 @@ slint::slint! {
                             }
                         }
                     }
+                    }
                     // Styles
                     if root.page == 2: VerticalLayout {
                         padding: 14px; spacing: 12px; alignment: start;
                         Text { text: "Styles"; font-size: 24px; font-weight: 700; color: T.ink; }
                         Text { text: "Ctrl + Win always writes Clean. Ctrl + Shift + Win writes in the style you pick here."; color: T.sub; }
                         HorizontalLayout { spacing: 12px;
-                            Example { name: "Clean"; keys: "Ctrl + Win  ·  always on"; fixed: true;
+                            Example { name: "Clean"; keys: "Always on"; fixed: true;
                                 said: "um so I think we should uh push the release to friday you know";
                                 wrote: "I think we should push the release to Friday."; }
                             Example { name: "Formal"; on: root.mode == "formal"; clicked => { root.pick-style("formal"); }
@@ -385,24 +419,22 @@ slint::slint! {
                     if root.page == 3: VerticalLayout {
                         padding: 14px; spacing: 12px; alignment: start;
                         Text { text: "Dictionary"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Names, brands and tech words Sondar should always spell your way."; color: T.sub; }
+                        Text { text: "Names and words Sondar should always spell your way."; color: T.sub; }
                         Card {
-                            title: "Add a word";
                             HorizontalLayout { spacing: 8px; height: 40px;
                                 Rectangle { border-radius: 9px; background: T.chip; border-width: inp.has-focus ? 2px : 1px; border-color: inp.has-focus ? T.blue : T.edge;
                                     TouchArea { clicked => { inp.focus(); } }
                                     inp := TextInput { x: 12px; width: parent.width - 24px; height: parent.height; vertical-alignment: center; single-line: true;
                                         text <=> root.draft; font-size: 14px; color: T.ink; accepted => { root.add-word(); } }
-                                    if root.draft == "": Text { x: 13px; height: parent.height; vertical-alignment: center; text: "Type a word and press Enter: a name, a brand, a product"; color: T.sub; }
+                                    if root.draft == "": Text { x: 13px; height: parent.height; vertical-alignment: center; text: "Add a name, brand or product"; color: T.sub; }
                                 }
-                                Rectangle { width: 96px; border-radius: 9px; background: ab.has-hover ? #2559D9 : T.blue;
+                                Rectangle { width: 96px; border-radius: 9px; background: root.draft == "" ? T.chip : (ab.has-hover ? #2559D9 : T.blue);
                                     ab := TouchArea { clicked => { root.add-word(); } }
-                                    Text { text: "Add"; color: #ffffff; font-weight: 700; } }
+                                    Text { text: "Add"; color: root.draft == "" ? T.sub : #ffffff; font-weight: 700; } }
                             }
-                            Text { text: "Used every time you talk: Sondar listens for them, and the clean-up spells them exactly like this."; color: T.sub; font-size: 11.5px; wrap: word-wrap; }
                         }
                         Card {
-                            title: root.words.length == 0 ? "Your words" : "Your words  ·  " + root.words.length;
+                            title: "Your words";
                             if root.words.length == 0: Text { text: "No words yet. Add the ones Sondar gets wrong."; color: T.sub; }
                             for w[i] in root.words: HorizontalLayout { spacing: 10px; height: 30px;
                                 Text { text: w; font-size: 14px; font-weight: 600; color: T.ink; vertical-alignment: center; }
@@ -414,17 +446,14 @@ slint::slint! {
                     if root.page == 5: VerticalLayout {
                         padding: 14px; spacing: 12px; alignment: start;
                         Text { text: "Invite a friend"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Sondar is free and open source. Send the link to anyone on Windows."; color: T.sub; }
-                        Rectangle { height: 132px; border-radius: 12px; background: T.hero;
-                            VerticalLayout { padding: 20px; spacing: 14px;
-                                Text { text: "Talk instead of typing, in any app."; font-size: 24px; font-weight: 700; color: #ffffff; }
-                                HorizontalLayout { spacing: 10px; alignment: start; height: 36px;
-                                    Rectangle { width: lk.preferred-width + 30px; border-radius: 18px; background: #ffffff;
-                                        lk := Text { text: "github.com/utkarshalpha/sondar"; color: #0B1226; font-weight: 600; } }
-                                    Rectangle { width: cl.preferred-width + 30px; border-radius: 18px; background: cb.has-hover ? #ffffff45 : #ffffff2a;
-                                        cb := TouchArea { clicked => { root.copy-link(); } }
-                                        cl := Text { text: root.copied ? "Copied  ✓" : "Copy link"; color: #ffffff; font-weight: 700; } }
-                                }
+                        Text { text: "Sondar is free. Send the link to anyone on Windows."; color: T.sub; }
+                        Card {
+                            HorizontalLayout { spacing: 8px; height: 38px;
+                                Rectangle { border-radius: 9px; background: T.chip; border-width: 1px; border-color: T.edge;
+                                    Text { x: 12px; height: parent.height; vertical-alignment: center; text: "github.com/utkarshalpha/sondar"; color: T.ink; } }
+                                Rectangle { width: 110px; border-radius: 9px; background: cb.has-hover ? #2559D9 : T.blue;
+                                    cb := TouchArea { clicked => { root.copy-link(); } }
+                                    Text { text: root.copied ? "Copied" : "Copy link"; color: #ffffff; font-weight: 700; } }
                             }
                         }
                         Card {
@@ -752,40 +781,58 @@ fn fill(app: &App) {
     let short = |w: usize| if w == 0 { String::new() } else if w < 1000 { w.to_string() } else { format!("{:.1}k", w as f32 / 1000.0) };
     app.set_bar_labels(slint::ModelRc::new(slint::VecModel::from(per.iter().map(|&w| SharedString::from(short(w))).collect::<Vec<_>>())));
     app.set_week_words(num(week).into());
-    app.set_today_words(num(per[6]).into());
     // typing at about 40 words a minute versus speaking at about 150
     let saved = (week as f32 / 40.0 - week as f32 / 150.0).round() as i64;
     app.set_saved(if saved >= 60 { format!("{} h {} m", saved / 60, saved % 60) } else { format!("{saved} min") }.into());
-    let month_start = history::days(y, m, 1);
-    let month_words: usize = all.iter().filter(|e| e.day >= month_start).map(|e| words(&e.text)).sum();
-    app.set_month(format!("{} words this month\n{} min spoken", num(month_words), history::month_minutes().round() as i64).into());
     let when = |e: &history::Entry| match today - e.day {
         0 => e.time.clone(),
         1 => format!("Yesterday {}", e.time),
         n if n < 7 => format!("{} {}", WD[e.day.rem_euclid(7) as usize], e.time),
         n => format!("{n} days ago"),
     };
-    app.set_last(all.first().map(|e| e.text.replace('\n', " ")).unwrap_or_default().into());
     app.set_recent(items(all.iter().take(4).map(|e| (when(e), e.text.replace('\n', " "))).collect()));
     app.set_history(items(all.iter().map(|e| (when(e), e.text.clone())).collect()));
     let s = crate::util::load_json("settings.json");
     app.set_mode(s["mode"].as_str().unwrap_or("formal").into());
     let speak = match s["speak"].as_str().unwrap_or("en") { "hinglish" => "Hinglish", "mixed" => "Hindi + English", _ => "English" };
     let mic = s["mic"].as_str().filter(|m| !m.is_empty()).unwrap_or("Windows default");
-    let keys = crate::util::load_json("keys.json");
-    let polish = if keys["groq"].as_str().is_some_and(|k| !k.trim().is_empty()) { "On" } else { "Off: no Groq key" };
+    let polish = if !crate::util::key("groq").is_empty() { "On" } else { "Off: no Groq key" };
     app.set_setup(items(vec![
         ("You speak".into(), speak.into()),
         ("Shortcut".into(), "Ctrl + Win".into()),
         ("Microphone".into(), mic.into()),
         ("Clean-up".into(), polish.into()),
     ]));
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let mut c = user.chars();
-    let name: String = c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default();
-    app.set_initial(name.chars().next().map(String::from).unwrap_or_default().into());
-    app.set_name(name.into());
 }
+
+fn mask(k: &str) -> String {
+    let c: Vec<char> = k.chars().collect();
+    if c.len() < 10 { return "••••".into(); }
+    format!("{}••••••{}", c[..4].iter().collect::<String>(), c[c.len() - 3..].iter().collect::<String>())
+}
+
+fn show_keys(app: &App) {
+    let get = |n: &str| { let k = crate::util::key(n); if k.is_empty() { String::new() } else { mask(&k) } };
+    app.set_dg_saved(get("deepgram").into());
+    app.set_groq_saved(get("groq").into());
+}
+
+/// Asks the service whether the key works, before saving it.
+fn check_key(deepgram: bool, k: &str) -> Result<(), String> {
+    let t = std::time::Duration::from_secs(8);
+    let r = if deepgram {
+        ureq::get("https://api.deepgram.com/v1/projects").timeout(t).set("Authorization", &format!("Token {k}")).call()
+    } else {
+        ureq::get("https://api.groq.com/openai/v1/models").timeout(t).set("Authorization", &format!("Bearer {k}")).call()
+    };
+    match r {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(401 | 403, _)) => Err("This key was not accepted. Copy it again, the whole key.".into()),
+        Err(ureq::Error::Status(c, _)) => Err(format!("The service answered {c}. Try again in a minute.")),
+        Err(_) => Err("Could not reach the service. Check your internet and try again.".into()),
+    }
+}
+
 
 pub fn run(measure: bool) {
     unsafe {
@@ -848,6 +895,34 @@ pub fn run(measure: bool) {
                 crate::util::save_setting("words", serde_json::json!(list));
             }
             a.set_words(word_model(list));
+        });
+        show_keys(&app);
+        if app.get_dg_saved().is_empty() { app.set_page(4); }
+        let weak = app.as_weak();
+        app.on_save_key(move |which| {
+            let Some(a) = weak.upgrade() else { return };
+            let dg = which.as_str() == "deepgram";
+            let k = if dg { a.get_dg_draft() } else { a.get_groq_draft() }.trim().to_string();
+            let (ok, msg) = if k.is_empty() { (false, "Paste a key first.".to_string()) }
+                else if !crate::util::key_shape_ok(&k) { (false, "That doesn't look like a key. Copy only the key, nothing around it.".to_string()) } else {
+                match check_key(dg, &k) {
+                    Ok(()) if !crate::util::set_key(if dg { "deepgram" } else { "groq" }, &k) => (false, "Could not save the key safely. Try again.".into()),
+                    Ok(()) => {
+                        // the key was pasted from the clipboard: don't leave it lying there
+                        if crate::paste::get_text().is_some_and(|c| String::from_utf16_lossy(&c).trim_end_matches(char::from(0)).trim() == k) { crate::paste::copy(""); }
+                        (true, if dg { "Saved and working. Press Ctrl + Win anywhere and talk.".into() } else { "Saved and working. Clean-up and styles are on.".into() })
+                    }
+                    Err(e) => (false, e),
+                }
+            };
+            if dg { a.set_dg_ok(ok); a.set_dg_msg(msg.into()); if ok { a.set_dg_draft("".into()); } }
+            else { a.set_groq_ok(ok); a.set_groq_msg(msg.into()); if ok { a.set_groq_draft("".into()); } }
+            show_keys(&a);
+            fill(&a);
+        });
+        app.on_get_key(|which| {
+            let url = if which.as_str() == "deepgram" { "https://console.deepgram.com/signup" } else { "https://console.groq.com/keys" };
+            unsafe { windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), crate::tray::wide("open").as_ptr(), crate::tray::wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), 1); }
         });
         let weak = app.as_weak();
         app.on_copy_link(move || {

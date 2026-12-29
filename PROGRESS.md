@@ -86,3 +86,13 @@ exe              about 7.3 MB
 - Setup moved to Settings. Dictionary hint uses neutral examples.
 - Pill: no timer, sits higher, its glass follows the Settings > Look choice.
 - Six new logo options drawn for the user to pick (Documents/Sondar Plans/logo options).
+
+## 2026-12-29 (evening)
+- Keys: Settings now opens with a Keys card. People paste their own Deepgram key (needed) and Groq key (optional), each with a "Get a free key" button. A key is tried against the provider before it is saved, and a wrong key says so.
+- Keys are locked to this Windows account with DPAPI and stored as "dpapi:..." in ~/.sondar/keys.json; old plain keys are locked the first time they are read. Keys are shown masked, and the clipboard is cleared if it still holds the key.
+- First run with no Deepgram key opens the dashboard on Settings; the pill says "Add your Deepgram key to start."
+- Start, stop, cancel and error sounds, made by the app itself (no sound files).
+- Pill colours now match the dashboard (blue accent, same glass and ink).
+- Live text no longer freezes when Deepgram drops the link mid-dictation: the app reconnects and resends only the audio after the last finished words.
+- New logo: "Voice cut" (option A), a rounded square split by a voice wave, in the app blue #2F6BF0, drawn sharp at every icon size. Checked with a Google image search: the plain cut S was already used by Zof AI, SEEB and InLight, the wave version had no match.
+- Clean-up review of every dashboard screen: removed the avatar and month stats from the side menu (there is no sign-in), the greeting and repeated "Last" line on Home, repeated "Esc cancels", the badges on keys, the slogan banner on Invite and the extra card title on Dictionary. History is plain rows instead of a card per entry. The Clean style no longer looks selected. The selected menu item no longer turns bold, so the text stays still. Save and Add are only blue once there is something to save.

@@ -60,8 +60,7 @@ fn test_clip(path: &str) {
     let mono16: Vec<u8> = (0..((pcm.len() as f64 / step) as usize))
         .flat_map(|i| (pcm[(i as f64 * step) as usize] as i16).to_le_bytes())
         .collect();
-    let keys = util::load_json("keys.json");
-    let key = keys["deepgram"].as_str().unwrap_or("").trim().to_string();
+    let key = crate::util::key("deepgram");
     let settings = util::load_json("settings.json");
     let lang = if settings["speak"] == "hinglish" { "hi" } else if settings["speak"] == "mixed" { "multi" } else { "en" };
     let (atx, arx) = mpsc::channel::<Vec<u8>>();
@@ -107,6 +106,9 @@ fn main() {
     let (tx, rx) = mpsc::channel::<Event>();
     hook::start(tx);
     tray::start();
+    if util::key("deepgram").is_empty() {
+        tray::open_dashboard(); // first run: straight to Settings > Keys
+    }
     pill::start();
     if open {
         tray::open_dashboard();
@@ -122,7 +124,7 @@ fn main() {
                     log(&format!("could not start: {e}"));
                     util::sound("error");
                     if e.contains("key") {
-                        pill::notice(pill::Icon::Err, "Add a speech key to start.", "", Some(("Open", pill::Act::History)), 8);
+                        pill::notice(pill::Icon::Err, "Add your Deepgram key to start.", "", Some(("Add key", pill::Act::History)), 8);
                     } else {
                         pill::notice(pill::Icon::Err, "Microphone not found.", "", Some(("Settings", pill::Act::MicSettings)), 8);
                     }
@@ -130,7 +132,7 @@ fn main() {
             },
             (Event::Toggle(_), Some(s)) => finish(s),
             (Event::Cancel, Some(s)) => {
-                util::sound("error");
+                util::sound("cancel");
                 s.cancel.store(true, Ordering::SeqCst);
                 s.stop.store(true, Ordering::SeqCst);
                 pill::show(pill::State::Cancelled);
@@ -143,8 +145,7 @@ fn main() {
 }
 
 fn begin(styled: bool) -> Result<Session, String> {
-    let keys = util::load_json("keys.json");
-    let key = keys["deepgram"].as_str().unwrap_or("").trim().to_string();
+    let key = crate::util::key("deepgram");
     if key.is_empty() {
         return Err("no Deepgram key in Settings".into());
     }
@@ -157,7 +158,7 @@ fn begin(styled: bool) -> Result<Session, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let (s2, c2) = (stop.clone(), cancel.clone());
     let worker = thread::spawn(move || deepgram::run(&key, lang, audio_rx, s2, c2, started));
-    util::sound("tap");
+    util::sound("start");
     log(&format!("listening ({lang}{})", if styled { ", style" } else { "" }));
     let style = styled.then(|| match util::load_json("settings.json")["mode"].as_str().unwrap_or("formal") {
         "prompt" => "Prompt".to_string(),
@@ -170,7 +171,7 @@ fn begin(styled: bool) -> Result<Session, String> {
 
 fn finish(s: Session) {
     let stopped = Instant::now();
-    util::sound("tap");
+    util::sound("stop");
     s.stop.store(true, Ordering::SeqCst);
     drop(s._mic); // mic off at once
     crate::audio::LEVEL.store(0, Ordering::Relaxed);
@@ -187,7 +188,7 @@ fn finish(s: Session) {
     // the live link broke, or came back empty although you spoke: send the whole recording again
     if out.broken || (text.is_empty() && spoke > 1.5 && audio::PEAK.load(Ordering::Relaxed) > 1500) {
         log(&format!("live result incomplete ({} chars for {spoke:.0}s): sending the whole recording", text.len()));
-        let key = util::load_json("keys.json")["deepgram"].as_str().unwrap_or("").trim().to_string();
+        let key = crate::util::key("deepgram");
         match deepgram::transcribe_file(&key, s.lang, &out.audio) {
             Some(t) if t.trim().chars().count() >= text.chars().count() => text = t.trim().to_string(),
             Some(_) => {}
@@ -263,7 +264,7 @@ fn lang() -> &'static str {
 /// The pill's Retry: a recording kept while offline goes out again; the text lands on the clipboard and the card.
 pub fn retry_unsent(path: &str) {
     let Ok(b) = std::fs::read(path) else { return pill::show(pill::State::Hidden) };
-    let key = util::load_json("keys.json")["deepgram"].as_str().unwrap_or("").trim().to_string();
+    let key = crate::util::key("deepgram");
     let lang = lang();
     match deepgram::transcribe_file(&key, lang, b.get(44..).unwrap_or(&[])) {
         Some(t) if !t.trim().is_empty() => {
@@ -323,7 +324,7 @@ fn pill_demo() {
     wait();
     pill::show(State::Cancelled);
     wait();
-    pill::notice(Icon::Err, "Add a speech key to start.", "", Some(("Open", Act::History)), 8);
+    pill::notice(Icon::Err, "Add your Deepgram key to start.", "", Some(("Add key", Act::History)), 8);
     wait();
     log(&format!("pill demo done, {} MB", memory_mb()));
 }

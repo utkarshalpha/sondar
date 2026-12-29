@@ -59,11 +59,6 @@ pub fn add_usage(seconds: f32) {
     let _ = std::fs::write(home().join("usage.json"), u.to_string());
 }
 
-pub fn month_minutes() -> f64 {
-    let (y, m, ..) = now();
-    load_json("usage.json")[format!("{y}-{m:02}")].as_f64().unwrap_or(0.0) / 60.0
-}
-
 pub fn load() -> Vec<Entry> {
     let s = std::fs::read_to_string(home().join("recent dictations.txt")).unwrap_or_default().replace("\r\n", "\n");
     s.split(SEP)

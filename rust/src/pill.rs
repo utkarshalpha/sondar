@@ -307,11 +307,13 @@ fn palette() -> Pal {
 
 fn palette_solid() -> Pal {
     if crate::dashboard::system_dark() {
-        Pal { bg: 0xF20E0E10, edge: 0x22FFFFFF, ink: 0xFFF4F4F5, dim: 0x8CF4F4F5, bars: 0xFFF4F4F5, ghost: 0x1FFFFFFF }
+        // the dashboard's own colours: deep blue-grey glass, soft white text, Sondar blue
+        Pal { bg: 0xF21C2030, edge: 0x26FFFFFF, ink: 0xFFF5F7FF, dim: 0xB3EEF2FF, bars: 0xFF7FA2FF, ghost: 0x1CFFFFFF }
     } else {
-        Pal { bg: 0xF8FFFFFF, edge: 0x1C000000, ink: 0xFF111113, dim: 0x85111113, bars: 0xFF111113, ghost: 0x12000000 }
+        Pal { bg: 0xF8F3F6FF, edge: 0x220B1533, ink: 0xFF0B1533, dim: 0xA60B1533, bars: 0xFF2F6BF0, ghost: 0x140E1A3A }
     }
 }
+const BLUE: u32 = 0xFF2F6BF0;
 const GREEN: u32 = 0xFF2BB673;
 const AMBER: u32 = 0xFFE9A23B;
 const RED: u32 = 0xFFE5484D;
@@ -612,9 +614,9 @@ unsafe fn draw_icon(g: P, _r: &Res, k: Icon, x: f32, y: f32, sc: f32) {
 unsafe fn button(g: P, r: &Res, ui: &mut Ui, label: &str, primary: bool, act: Act, x: f32, y: f32, sc: f32, p: &Pal) -> f32 {
     let w = r.width(label, 1) + 18.0 * sc;
     let h = 24.0 * sc;
-    // primary: the ink colour filled (white on the dark pill, black on the light one); else a quiet tint
-    rrect(g, x, y, w, h, 12.0 * sc, if primary { p.ink } else { p.ghost }, 0, 0.0);
-    text(g, label, r.bold, r.one, RectF { x: x + 9.0 * sc - 1.0 * sc, y, w, h }, if primary { p.bg | 0xFF000000 } else { p.ink });
+    // primary: Sondar blue, like the dashboard's buttons; else a quiet tint
+    rrect(g, x, y, w, h, 12.0 * sc, if primary { BLUE } else { p.ghost }, 0, 0.0);
+    text(g, label, r.bold, r.one, RectF { x: x + 9.0 * sc - 1.0 * sc, y, w, h }, if primary { 0xFFFFFFFF } else { p.ink });
     ui.buttons.push((RectF { x, y, w, h }, act));
     w
 }

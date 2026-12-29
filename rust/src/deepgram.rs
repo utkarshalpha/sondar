@@ -77,7 +77,7 @@ fn send(ws: &mut Ws, m: Message, st: &mut Stats) -> bool {
 }
 
 /// Reads all that has arrived. Returns false once the socket is closed or broken.
-fn drain(ws: &mut Ws, finals: &mut Vec<String>, first: &mut Option<u128>, t0: Instant, st: &mut Stats, lang: &str) -> bool {
+fn drain(ws: &mut Ws, finals: &mut Vec<String>, first: &mut Option<u128>, t0: Instant, st: &mut Stats, lang: &str, end: &mut f64) -> bool {
     loop {
         match ws.read() {
             Ok(Message::Text(t)) => {
@@ -95,8 +95,11 @@ fn drain(ws: &mut Ws, finals: &mut Vec<String>, first: &mut Option<u128>, t0: In
                     *first = Some(t0.elapsed().as_millis());
                 }
                 let fin = v["is_final"].as_bool() == Some(true);
-                if fin && !words.is_empty() {
-                    finals.push(words.to_string());
+                if fin {
+                    if !words.is_empty() {
+                        finals.push(words.to_string());
+                    }
+                    *end = v["start"].as_f64().unwrap_or(0.0) + v["duration"].as_f64().unwrap_or(0.0);
                 }
                 // the pill shows the last few sentences, still-changing words included
                 let mut shown: Vec<&str> = finals.iter().rev().take(6).map(|s| s.as_str()).collect();
@@ -129,11 +132,21 @@ fn drain(ws: &mut Ws, finals: &mut Vec<String>, first: &mut Option<u128>, t0: In
     }
 }
 
+/// Opens one live link, ready for non-blocking use.
+fn open(key: &str, lang: &str) -> Result<Ws, String> {
+    let mut req = url(lang).into_client_request().map_err(|e| e.to_string())?;
+    req.headers_mut().insert("Authorization", format!("Token {key}").parse().map_err(|_| "bad key".to_string())?);
+    let (ws, _) = tungstenite::connect(req).map_err(|e| e.to_string())?;
+    if let Some(t) = tcp(&ws) {
+        let _ = t.set_nodelay(true);
+        let _ = t.set_nonblocking(true);
+    }
+    Ok(ws)
+}
+
 pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool>, cancel: Arc<AtomicBool>, t0: Instant) -> Option<Outcome> {
-    let mut req = url(lang).into_client_request().ok()?;
-    req.headers_mut().insert("Authorization", format!("Token {key}").parse().ok()?);
     let mut all: Vec<u8> = Vec::new();
-    let (mut ws, _) = match tungstenite::connect(req) {
+    let mut ws = match open(key, lang) {
         Ok(x) => x,
         Err(e) => {
             // no live link at all: keep recording anyway, the whole clip is sent once you stop
@@ -148,12 +161,14 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
         }
     };
     let connect_ms = t0.elapsed().as_millis();
-    if let Some(t) = tcp(&ws) {
-        let _ = t.set_nodelay(true);
-        let _ = t.set_nonblocking(true);
-    }
     let (mut finals, mut first, mut st) = (Vec::new(), None, Stats::default());
     let mut alive = true;
+    // where this link's audio starts in the recording, and where Deepgram's last sure words end (seconds)
+    let (mut base, mut end) = (0.0f64, 0.0f64);
+    let mut next_try = Instant::now();
+    let mut reconnects = 0;
+    // test only: SONDAR_TEST_DROP=<seconds> cuts the live link once at that point, to check the reconnect
+    let mut drop_at = std::env::var("SONDAR_TEST_DROP").ok().and_then(|s| s.parse::<f32>().ok());
 
     // while talking: keep every chunk, send it as it comes, read words in between.
     // If the link breaks, recording goes on: nothing you say is dropped.
@@ -170,10 +185,37 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
+        if alive && drop_at.is_some_and(|d| all.len() as f32 / 32000.0 >= d) {
+            drop_at = None;
+            let _ = ws.close(None);
+            st.last_err = "test drop".into();
+            alive = false;
+            log("live link broke (test drop); still recording, reconnecting");
+        }
         if alive {
-            alive = drain(&mut ws, &mut finals, &mut first, t0, &mut st, lang);
+            alive = drain(&mut ws, &mut finals, &mut first, t0, &mut st, lang, &mut end);
             if !alive {
-                log(&format!("live link broke after {:.1}s ({}); still recording", all.len() as f32 / 32000.0, st.last_err));
+                log(&format!("live link broke after {:.1}s ({}); still recording, reconnecting", all.len() as f32 / 32000.0, st.last_err));
+            }
+        }
+        // link lost while you are still talking: open a new one and pick up from the last sure words,
+        // so the live words carry on and nothing is said twice
+        if !alive && Instant::now() >= next_try && reconnects < 20 {
+            next_try = Instant::now() + Duration::from_secs(2);
+            if let Ok(nw) = open(key, lang) {
+                let _ = ws.close(None);
+                ws = nw;
+                reconnects += 1;
+                base += end;
+                end = 0.0;
+                let from = ((base * 16000.0) as usize * 2).min(all.len());
+                for c in all[from..].chunks(3200) {
+                    st.bytes += c.len();
+                    send(&mut ws, Message::Binary(c.to_vec().into()), &mut st);
+                }
+                st.last_err.clear();
+                alive = true;
+                log(&format!("live link back (try {reconnects}), resent from {base:.1}s"));
             }
         }
     }
@@ -192,7 +234,7 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
         send(&mut ws, Message::Text(r#"{"type":"Finalize"}"#.into()), &mut st);
         send(&mut ws, Message::Text(r#"{"type":"CloseStream"}"#.into()), &mut st);
         let until = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < until && drain(&mut ws, &mut finals, &mut first, t0, &mut st, lang) {
+        while Instant::now() < until && drain(&mut ws, &mut finals, &mut first, t0, &mut st, lang, &mut end) {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -205,7 +247,7 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
         if st.last_err.is_empty() { String::new() } else { format!(", problem: {}", st.last_err) }
     ));
     while let Ok(c) = audio.try_recv() { all.extend_from_slice(&c); }
-    let broken = !st.last_err.is_empty() || !alive && st.bytes + 32000 < all.len();
+    let broken = !alive || !st.last_err.is_empty();
     Some(Outcome { text: finals.join(" "), audio: all, broken, connect_ms, first_words_ms: first })
 }
 

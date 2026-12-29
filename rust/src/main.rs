@@ -10,6 +10,8 @@ mod deepgram;
 mod hinglish;
 mod history;
 mod hook;
+mod install;
+mod messages;
 mod paste;
 mod pill;
 mod polish;
@@ -115,11 +117,20 @@ fn main() {
             return test_clip(p);
         }
     }
+    if let Some(i) = args.iter().position(|a| a == "--pill-shots") {
+        return pill::shots(std::path::Path::new(args.get(i + 1).map(String::as_str).unwrap_or("pill")));
+    }
     if args.iter().any(|a| a == "--pill-demo") {
         return pill_demo();
     }
     if args.iter().any(|a| a == "--dashboard") {
         return dashboard::run(args.iter().any(|a| a == "--measure"));
+    }
+    if args.iter().any(|a| a == "--uninstall") {
+        return install::uninstall();
+    }
+    if install::install_if_needed() {
+        return; // the installed copy has started
     }
     let open = args.iter().any(|a| a == "--open");
     if tray::already_running(open) {
@@ -147,11 +158,7 @@ fn main() {
                 Err(e) => {
                     log(&format!("could not start: {e}"));
                     util::sound("error");
-                    if e.contains("key") {
-                        pill::notice(pill::Icon::Err, "Add your Deepgram key in Settings", "", None, 4);
-                    } else {
-                        pill::notice(pill::Icon::Err, "No microphone found", "", None, 3);
-                    }
+                    if e.contains("key") { messages::no_key() } else { messages::no_microphone() }.show();
                 }
             },
             // Shift held when starting or when finishing: written in your style
@@ -166,10 +173,10 @@ fn main() {
                 util::sound("cancel");
                 s.cancel.store(true, Ordering::SeqCst);
                 s.stop.store(true, Ordering::SeqCst);
-                pill::show(pill::State::Cancelled);
+                messages::cancelled(false).show();
                 log("cancelled");
             }
-            (Event::Cancel, None) => {}
+            (Event::Cancel, None) => pill::close_message(),
         }
         hook::set_recording(session.is_some());
     }
@@ -248,8 +255,8 @@ fn finish(s: Session) {
         if spoke >= 1.0 || saved.is_some() {
             util::sound("error"); // no error sound for a quick tap by mistake
         }
-        if let Some(f) = saved {
-            pill::notice(pill::Icon::Err, "No internet", "saved", Some(("Retry", pill::Act::Retry(f.to_string_lossy().into()))), 20);
+        if saved.is_some() {
+            messages::no_internet().show();
             return;
         }
         let peak = audio::PEAK.load(Ordering::Relaxed);
@@ -258,18 +265,20 @@ fn finish(s: Session) {
             pill::show(pill::State::Hidden); // a quick tap by mistake: just close
             return;
         }
-        let hint = if peak < 1500 { "check your mic" } else { "try a bit closer" };
-        pill::notice(pill::Icon::Warn, "Nothing heard", hint, None, 2);
+        messages::nothing_heard(peak < 1500).show();
         return;
     }
-    let busy = polish::WHY.load(Ordering::Relaxed) != polish::OK;
+    let why = polish::WHY.load(Ordering::Relaxed);
     if paste::can_paste() && paste::has_field() && paste::deliver(&text) {
-        let note = busy.then(|| "as spoken, clean-up unavailable".to_string());
-        pill::show(pill::State::Pasted { words: text.split_whitespace().count(), note, style: s.styled.then(|| styles::label(&styles::current())) });
+        if why == polish::OK {
+            messages::pasted(text.split_whitespace().count(), s.styled.then(|| styles::label(&styles::current())))
+        } else {
+            messages::pasted_as_spoken(why)
+        }
+        .show();
     } else {
-        paste::copy(&text);
-        log("nowhere to paste: showed the card");
-        pill::show(pill::State::Card { title: "Copied".into(), text: text.clone() });
+        log("nowhere to paste: copied instead");
+        if paste::copy(&text) { messages::copied() } else { messages::copy_failed() }.show();
     }
     history::remember(&text);
     history::add_usage(stopped.duration_since(s.started).as_secs_f32());
@@ -295,11 +304,6 @@ fn lang() -> &'static str {
     }
 }
 
-/// The pill's Retry: a recording kept while offline goes out again; the text lands on the clipboard and the card.
-pub fn retry_unsent(path: &str) {
-    send_unsent(path, false);
-}
-
 /// Runs for the life of the app: recordings kept while offline go out by themselves once the internet is back.
 /// Never while you are speaking; quiet when still offline.
 fn send_unsent_when_online() {
@@ -312,91 +316,44 @@ fn send_unsent_when_online() {
         let mut files: Vec<_> = dir.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
         files.sort();
         for f in files {
-            if hook::recording() || !send_unsent(&f.to_string_lossy(), true) {
+            if hook::recording() || !send_unsent(&f) {
                 break;
             }
         }
     });
 }
 
-/// Sends one kept recording. Quiet: no pill when still offline (the background retry). True when it went out.
-fn send_unsent(path: &str, quiet: bool) -> bool {
-    let Ok(b) = std::fs::read(path) else {
-        if !quiet { pill::show(pill::State::Hidden); }
-        return false;
-    };
-    let key = crate::util::key("deepgram");
+/// Sends one kept recording. False when still offline.
+fn send_unsent(path: &std::path::Path) -> bool {
+    let Ok(b) = std::fs::read(path) else { return false };
     let lang = lang();
-    match deepgram::transcribe_file(&key, lang, b.get(44..).unwrap_or(&[])) {
-        Some(t) if !t.trim().is_empty() => {
-            let text = polish::cleanup(t.trim(), lang);
-            paste::copy(&text);
-            history::remember(&text);
-            let _ = std::fs::remove_file(path);
-            log(if quiet { "unsent recording sent by itself, internet back" } else { "unsent recording sent" });
-            pill::show(pill::State::Card { title: "Sent and copied".into(), text });
-            true
-        }
-        Some(_) => {
-            let _ = std::fs::remove_file(path);
-            if !quiet { pill::notice(pill::Icon::Warn, "Nothing heard", "", None, 4); }
-            true
-        }
-        None => {
-            if !quiet { pill::notice(pill::Icon::Err, "Still offline", "saved", Some(("Retry", pill::Act::Retry(path.to_string()))), 20); }
-            false
-        }
+    let Some(heard) = deepgram::transcribe_file(&util::key("deepgram"), lang, b.get(44..).unwrap_or(&[])) else { return false };
+    let _ = std::fs::remove_file(path);
+    if !heard.trim().is_empty() {
+        let text = polish::cleanup(heard.trim(), lang);
+        history::remember(&text);
+        log("saved recording written, internet back");
+        messages::saved_recording_ready(text).show();
     }
+    true
 }
 
-/// `--pill-demo`: every pill state in turn, 2 s each, for checking the look without speaking.
+/// `--pill-demo`: every pill state in turn on the screen, for checking how it moves.
 fn pill_demo() {
-    use pill::{Act, Icon, State};
     pill::start();
     thread::sleep(std::time::Duration::from_millis(400));
-    let words = "so kal ki meeting mein thoda late ho jaunga please text bhej dena before 5 baje aur Rahul ko bhi bata dena and also send the deck to the whole team by tonight";
-    // like real speech: one word at a time, and the newest word is first a wrong guess, then corrected
-    let talk = |n: usize| {
-        let w: Vec<&str> = words.split(' ').collect();
-        for i in 0..n {
-            let k = (i / 2 + 1).min(w.len());
-            let mut shown = w[..k].join(" ");
-            if i % 2 == 0 && k < w.len() {
-                shown.push_str(" uh");
-            }
-            pill::live(&shown);
-            audio::LEVEL.store([3000, 9000, 6000, 12000, 4000, 8000][i % 6], Ordering::Relaxed);
+    for (name, state, words, offline) in pill::samples() {
+        log(&format!("pill demo: {name}"));
+        let talking = matches!(state, pill::State::Listening { .. });
+        pill::show(state);
+        pill::offline(offline);
+        let all: Vec<&str> = words.split(' ').collect();
+        for i in 0..16 {
+            let k = if talking { (i + 1).min(all.len()) } else { all.len() };
+            pill::live(&all[..k].join(" "));
+            audio::LEVEL.store(if talking { [3000, 9000, 6000, 12000, 4000, 8000][i % 6] } else { 0 }, Ordering::Relaxed);
             thread::sleep(std::time::Duration::from_millis(120));
         }
-    };
-    let wait = || thread::sleep(std::time::Duration::from_millis(2000));
-    pill::show(State::Listening { style: None });
-    talk(60);
-    pill::show(State::Listening { style: Some("Formal".into()) });
-    pill::live("please share the deck before friday");
-    talk(0);
-    wait();
-    pill::show(State::Writing { style: Some("Prompt".into()) });
-    pill::live("Kal ki meeting mein thoda late ho jaunga.");
-    wait();
-    pill::show(State::Pasted { words: 12, note: None, style: Some("Prompt".into()) });
-    wait();
-    pill::show(State::Card { title: "Copied".into(), text: "Kal ki meeting mein thoda late ho jaunga, please text bhej dena before 5 baje aur Rahul ko bhi bata dena.".into() });
-    wait();
-    pill::notice(Icon::Err, "No internet", "saved", Some(("Retry", Act::Retry(String::new()))), 20);
-    wait();
-    pill::show(State::Listening { style: None });
-    pill::offline();
-    wait();
-    pill::notice(Icon::Warn, "Nothing heard", "check your mic", None, 4);
-    wait();
-    pill::notice(Icon::Err, "No microphone found", "", None, 3);
-    wait();
-    pill::show(State::Pasted { words: 30, note: Some("as spoken, clean-up unavailable".into()), style: None });
-    wait();
-    pill::show(State::Cancelled);
-    wait();
-    pill::notice(Icon::Err, "Add your Deepgram key in Settings", "", None, 4);
-    wait();
+    }
     log(&format!("pill demo done, {} MB", memory_mb()));
 }

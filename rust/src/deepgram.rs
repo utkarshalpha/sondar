@@ -221,7 +221,7 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
         Err(e) => {
             // no live link at all: keep recording anyway, the whole clip is sent once you stop
             log(&format!("deepgram connect failed: {e}"));
-            crate::pill::offline();
+            crate::pill::offline(true);
             while !stop.load(Ordering::SeqCst) {
                 if let Ok(c) = audio.recv_timeout(Duration::from_millis(20)) { all.extend_from_slice(&c); }
             }
@@ -271,6 +271,9 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
                 log(&format!("live link broke after {:.1}s ({}); still recording, reconnecting", all.len() as f32 / 32000.0, st.last_err));
             }
         }
+        if !alive {
+            crate::pill::offline(true);
+        }
         // link lost while you are still talking: open a new one and pick up from the last sure words,
         // so the live words carry on and nothing is said twice
         if !alive && Instant::now() >= next_try && reconnects < 20 {
@@ -288,6 +291,7 @@ pub fn run(key: &str, lang: &str, audio: Receiver<Vec<u8>>, stop: Arc<AtomicBool
                 }
                 st.last_err.clear();
                 alive = true;
+                crate::pill::offline(false);
                 log(&format!("live link back (try {reconnects}), resent from {base:.1}s"));
             }
         }

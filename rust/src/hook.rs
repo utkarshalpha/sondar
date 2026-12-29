@@ -85,9 +85,14 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                 }
             }
-            if down && vk == 0x1B && RECORDING.load(Ordering::SeqCst) {
-                send(Event::Cancel);
-                return 1; // Esc stays with Sondar while recording
+            if down && vk == 0x1B {
+                if RECORDING.load(Ordering::SeqCst) {
+                    send(Event::Cancel);
+                    return 1; // Esc stays with Sondar while recording
+                }
+                if crate::pill::message_open() {
+                    send(Event::Cancel); // closes the message; your app gets the Esc too
+                }
             }
         }
     }

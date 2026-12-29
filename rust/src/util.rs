@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn home() -> PathBuf {
     // tests point SONDAR_HOME at a copy, so they never touch your real settings
@@ -10,11 +10,41 @@ pub fn home() -> PathBuf {
     PathBuf::from(base).join(".sondar")
 }
 
+/// Reads a JSON file of Sondar's. Another part of Sondar may be writing it this very moment: then it waits and reads again.
+fn read(name: &str) -> std::io::Result<serde_json::Value> {
+    let mut tries = 0;
+    loop {
+        match std::fs::read_to_string(home().join(name)) {
+            // a BOM from Notepad is fine
+            Ok(s) => return serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound || tries == 5 => return Err(e),
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+        tries += 1;
+    }
+}
+
 pub fn load_json(name: &str) -> serde_json::Value {
-    std::fs::read_to_string(home().join(name))
-        .ok()
-        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok()) // a BOM from Notepad is fine
-        .unwrap_or(serde_json::Value::Null)
+    read(name).unwrap_or(serde_json::Value::Null)
+}
+
+/// Writes a file so that it is always either the old one or the new one, whole: never half of it, even if the power goes.
+pub fn write_safely(path: &Path, data: &[u8]) -> bool {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
+    if std::fs::write(&tmp, data).is_ok() {
+        for _ in 0..20 {
+            if std::fs::rename(&tmp, path).is_ok() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15)); // someone is reading the old one
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+    log(&format!("could not write {}", path.display()));
+    false
 }
 
 /// Your Dictionary words (settings.json "words"): names and terms Sondar must spell your way.
@@ -22,16 +52,19 @@ pub fn words() -> Vec<String> {
     load_json("settings.json")["words"].as_array().map(|a| a.iter().filter_map(|w| w.as_str()).map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default()
 }
 
-/// Writes one setting into settings.json, keeping the rest.
-pub fn save_setting(key: &str, v: serde_json::Value) {
-    let mut s = load_json("settings.json");
-    if !s.is_object() {
-        s = serde_json::json!({});
-    }
+/// Writes one setting into settings.json, keeping the rest. A file that cannot be read is never written over.
+pub fn save_setting(key: &str, v: serde_json::Value) -> bool {
+    let path = home().join("settings.json");
+    let mut s = match read("settings.json") {
+        Ok(s) if s.is_object() => s,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::InvalidData => return false,
+        _ => {
+            let _ = std::fs::rename(&path, home().join("settings.unreadable.json")); // damaged: put aside, start fresh
+            serde_json::json!({})
+        }
+    };
     s[key] = v;
-    if let Ok(t) = serde_json::to_string_pretty(&s) {
-        let _ = std::fs::write(home().join("settings.json"), t);
-    }
+    serde_json::to_string_pretty(&s).is_ok_and(|t| write_safely(&path, t.as_bytes()))
 }
 
 // ---- Keys: locked with Windows DPAPI, so only this Windows account on this PC can read them.
@@ -92,11 +125,7 @@ pub fn set_key(name: &str, k: &str) -> bool {
         v = serde_json::json!({});
     }
     v[name] = serde_json::json!(format!("dpapi:{}", hex(&locked)));
-    let _ = std::fs::create_dir_all(home());
-    let path = home().join("keys.json");
-    let tmp = home().join("keys.json.tmp");
-    let Ok(t) = serde_json::to_string_pretty(&v) else { return false };
-    std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, &path).is_ok()
+    serde_json::to_string_pretty(&v).is_ok_and(|t| write_safely(&home().join("keys.json"), t.as_bytes()))
 }
 
 /// A key must look like one: 20 to 200 letters, digits, '_', '-' or '.'. Stops pasted junk or hidden line breaks.
@@ -105,29 +134,42 @@ pub fn key_shape_ok(k: &str) -> bool {
 }
 
 pub fn log(msg: &str) {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let path = home().join("native-log.txt");
     // never grows past about 1 MB: the older half goes
-    if std::fs::metadata(&path).map(|m| m.len() > 1_000_000).unwrap_or(false) {
-        if let Ok(t) = std::fs::read_to_string(&path) {
-            let cut = t.len() / 2;
-            let cut = t[cut..].find('\n').map(|i| cut + i + 1).unwrap_or(cut);
-            let _ = std::fs::write(&path, &t[cut..]);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000) {
+        if let Ok(b) = std::fs::read(&path) {
+            let _ = std::fs::write(&path, newer_half(&b));
         }
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-    {
+    let open = || std::fs::OpenOptions::new().create(true).append(true).open(&path);
+    let file = open().or_else(|_| {
+        let _ = std::fs::create_dir_all(home()); // the very first start
+        open()
+    });
+    if let Ok(mut f) = file {
         let _ = writeln!(f, "{now} {msg}");
     }
 }
 
-/// Private memory of this process, in MB (what Task Manager calls "memory").
+/// The second half of a log, from the start of a line. Works on bytes: a cut inside a letter must not matter.
+fn newer_half(b: &[u8]) -> &[u8] {
+    let half = &b[b.len() / 2..];
+    half.iter().position(|&c| c == b'\n').map(|i| &half[i + 1..]).unwrap_or(half)
+}
+
+/// If Sondar ever crashes, the log says where.
+pub fn log_crashes() {
+    std::panic::set_hook(Box::new(|i| log(&format!("CRASHED, please report this: {i}"))));
+}
+
+/// Opens a web page, a folder or a page of Windows Settings.
+pub fn open_link(what: &str) {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    unsafe { ShellExecuteW(std::ptr::null_mut(), w("open").as_ptr(), w(what).as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
+}
+
 /// Private memory of another process, in MB (0 if it cannot be read).
 pub fn process_mb(pid: u32) -> u64 {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -144,6 +186,7 @@ pub fn process_mb(pid: u32) -> u64 {
     }
 }
 
+/// Private memory of this process, in MB.
 pub fn memory_mb() -> u64 {
     use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -205,4 +248,32 @@ pub fn sound(name: &str) {
     ]);
     let i = match name { "start" => return, "stop" => 1, "cancel" => 2, _ => 3 };
     unsafe { PlaySoundW(all[i].as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn log_is_cut_between_lines_even_inside_a_letter() {
+        for pad in 0..4 {
+            let s = format!("{}कखग कखग\nsecond line\n", "x".repeat(20 + pad));
+            assert_eq!(newer_half(s.as_bytes()), b"second line\n");
+        }
+        assert_eq!(newer_half(b"no line end"), b"ne end");
+    }
+
+    #[test]
+    fn a_damaged_settings_file_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("t{}", std::process::id()));
+        std::env::set_var("SONDAR_HOME", &dir);
+        assert!(save_setting("a", serde_json::json!(1)) && save_setting("b", serde_json::json!(2)));
+        assert_eq!(load_json("settings.json"), serde_json::json!({"a": 1, "b": 2}));
+        std::fs::write(dir.join("settings.json"), "{\"a\": 1, \"b").unwrap();
+        assert!(save_setting("c", serde_json::json!(3)));
+        assert_eq!(load_json("settings.json"), serde_json::json!({"c": 3}));
+        assert!(dir.join("settings.unreadable.json").exists());
+        std::env::remove_var("SONDAR_HOME");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

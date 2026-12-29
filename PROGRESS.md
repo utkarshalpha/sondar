@@ -10,7 +10,7 @@ Overall   [############--------]  60%
 |---|-------|----------|-------|
 | 1 | Python app fixes (RAM, slow start, Hinglish, audit) | `[##########]` 100% | done |
 | 2 | Gen Z style (third mode) | `[##########]` 100% | done, commit 4a94901, not installed yet |
-| 3 | Pick the new app stack | `[##########]` 100% | Rust + Win32, built on PC-47 in the background |
+| 3 | Pick the new app stack | `[##########]` 100% | Rust + Win32 |
 | 4 | Rust app, slice 1: hotkey -> mic -> Deepgram -> paste | `[########--]` 80% | built: 388 KB file, 1.4 MB memory; waiting for your test (Ctrl+Alt+Space) |
 | 5 | Rust app, the rest: pill, tray, settings, modes, Hinglish, sign-in, meetings | `[#######---]` 70% | pill (all states), tray, styles, dictionary, never-lose-words done and installed; sign-in and meetings left |
 | 6 | Faster paste after you stop talking | `[----------]` 0% | pipeline change, works in Python and Rust |
@@ -46,7 +46,7 @@ The wait after you stop is mostly network (Deepgram finishing + Groq), so stage 
 - [ ] Auto-update (signed update files from GitHub Releases)
 - [ ] Sign-in: Google + Microsoft OAuth apps on the live server
 - [ ] Keys stored with Windows DPAPI, not plain text
-- [ ] `.sondar` folder permissions cleaned (two extra accounts can edit it)
+- [ ] `.sondar` folder permissions checked
 - [ ] Meeting upload off by default, or asked once
 - [ ] Log rotation + "clear history" button
 - [ ] Crash reports (opt-in)
@@ -61,7 +61,7 @@ The wait after you stop is mostly network (Deepgram finishing + Groq), so stage 
 
 ## Log
 
-- 2026-12-28: Rust slice 1 built on PC-47 (388 KB, 1.4 MB idle). Fixed Python build installed (no more Urdu). Progress board now in every chat with a Project map.
+- 2026-12-28: Rust slice 1 built (388 KB, 1.4 MB idle). Fixed Python build installed (no more Urdu). Progress board now in every chat with a Project map.
 - 2026-12-28: Gen Z mode added and tested. Framework research done. LogoLoom (logo tool) installed in `Documents\Sondar Plans\logo-tools`.
 - 2026-12-17: Hinglish in English letters, old logo back (17bb703).
 
@@ -127,7 +127,7 @@ exe              about 7.3 MB
 
 ## 2026-12-29 (afternoon)
 - Tried a new pill (resting bar, hover hint, border countdown, connection-lost tap, auto-send, crash recovery, backup speech). The user did not like it: all of it was taken back out. Pill, internet handling and sounds are as in ecdf55e.
-- Kept: Settings > Usage shows words this week, Groq clean-ups left today, and the real Deepgram balance (the key has admin rights). Clean-up on/off switch in Settings.
+- Kept: Settings > Usage shows words this week, Groq clean-ups left today, and the real Deepgram balance. Clean-up on/off switch in Settings.
 - Speech is Deepgram only, no backup service.
 - Lesson: keep it simple, one thing at a time; never reinstall while the user is recording (check the log first).
 - Pill is now solid black in light and dark (no glass), Sondar blue only in the wave. No green dot on Pasted, no yellow text. Copied shows just "Copied" and an X (no ring, no Ctrl V text). Problem messages are one short line; only a saved recording keeps a Retry button.
@@ -153,3 +153,12 @@ exe              about 7.3 MB
 - Start delay: Deepgram (US) is ~0.3 s each way. A kept-ready connection was tried and dropped: Deepgram closes idle ones within 5-10 s. Sondar now only looks the server up every 30 s while the PC is in use, so a press never waits on that (up to 0.5 s).
 - Internet drop: any break in the live link now sends the whole recording again at the end (a 60 s dictation had kept only its first 25 s). Recordings kept while offline go out by themselves within 20 s of the internet coming back, never while you speak, and land on the clipboard and in History.
 - Gen Z style removed (Formal and Prompt stay; anyone on Gen Z falls back to Formal). Log capped at about 1 MB. Opening the live link waits at most 5 s to reach Deepgram and 8 s for the handshake.
+
+## 2026-12-30 (night)
+- Pill bars adapt to the microphone's loudness: quiet voices move them as much as loud ones.
+- Pill redrawn from scratch. The blank space on the right came from the old drawing library, which said the text was wider than it drew it (20 px too much on a long line). Text is now measured by its real pixels: 14 px of room at both ends in every state, checked by a test at seven screen sizes.
+- Pill: the bars stay (grey) while Sondar writes, the style is a blue word beside the text, longer messages have an X with a ring that empties, and resting the mouse on the pill stops the countdown.
+- All pill messages rewritten in one place (messages.rs): what happened, then what to do, with a button where there is something to press (Open Settings, Allow, Copy).
+- Setup: the release file installs itself only when it is called "Setup"; a build of your own just runs.
+- The program carries its own C runtime, so it starts on a PC without Visual C++ installed.
+- settings.json and keys.json are written so that they are always whole; a damaged settings file is put aside, not overwritten. The log could crash the app when it was cut inside a Hindi letter: fixed.

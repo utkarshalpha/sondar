@@ -22,7 +22,7 @@ use crate::tray::{icon, wide};
 pub const CLASS: &str = "SondarDashboard";
 
 slint::slint! {
-    export struct Item { when: string, text: string }
+    export struct Item { when: string, text: string, long: bool, short: string }
     export struct MyStyle { name: string, rules: string }
 
     export global T {
@@ -267,6 +267,7 @@ slint::slint! {
         callback set-glass(int);
         in property <bool> cleanup-on;
         in property <string> groq-left;
+        in-out property <int> open-row: -1;
         in property <string> dg-balance: "Checking...";
         callback set-flag(string, bool);
         callback open-url(string);
@@ -322,6 +323,7 @@ slint::slint! {
                         Nav { label: "History"; on: root.page == 1; clicked => { root.page = 1; } }
                         Nav { label: "Styles"; on: root.page == 2; clicked => { root.page = 2; } }
                         Nav { label: "Dictionary"; on: root.page == 3; clicked => { root.page = 3; } }
+                        Nav { label: "Usage"; on: root.page == 5; clicked => { root.page = 5; } }
                         Nav { label: "Settings"; on: root.page == 4; clicked => { root.page = 4; } }
                         Rectangle {}
                         VerticalLayout { padding-left: 12px; spacing: 2px;
@@ -416,10 +418,41 @@ slint::slint! {
                                     if i > 0: Rectangle { height: 1px; background: T.edge; }
                                     HorizontalLayout { padding-top: 10px; padding-bottom: 10px; padding-right: 4px; spacing: 12px;
                                         Text { text: h.when; width: 96px; color: T.sub; font-size: 12px; font-weight: 600; }
-                                        Text { text: h.text; font-size: 13.5px; color: T.ink; wrap: word-wrap; }
+                                        VerticalLayout { spacing: 4px; horizontal-stretch: 1;
+                                            Text {
+                                                text: i == root.open-row ? h.text : h.short; font-size: 13.5px; color: T.ink; wrap: word-wrap;
+                                                TouchArea { mouse-cursor: pointer; clicked => { root.open-row = i == root.open-row ? -1 : i; } }
+                                            }
+                                            if h.long: Text {
+                                                text: i == root.open-row ? "Show less" : "Show all";
+                                                font-size: 12px; font-weight: 600; color: T.blue;
+                                                TouchArea { mouse-cursor: pointer; clicked => { root.open-row = i == root.open-row ? -1 : i; } }
+                                            }
+                                        }
                                         VerticalLayout { alignment: start; Btn { label: "Copy"; clicked => { root.copy(i); } } }
                                     }
                                 }
+                            }
+                        }
+                    }
+                    // Usage
+                    if root.page == 5: VerticalLayout {
+                        padding: 14px; spacing: 12px; alignment: start;
+                        Text { text: "Usage"; font-size: 24px; font-weight: 700; color: T.ink; }
+                        Card {
+                            title: "This week and today";
+                            HorizontalLayout { spacing: 10px; height: 24px;
+                                Text { text: "This week"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
+                                Text { text: root.week-words + " words, " + root.saved + " of typing saved"; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; }
+                            }
+                            HorizontalLayout { spacing: 10px; height: 24px;
+                                Text { text: "Groq today"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
+                                Text { text: root.groq-left; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            }
+                            HorizontalLayout { spacing: 10px; height: 28px;
+                                Text { text: "Deepgram credit"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
+                                Text { text: root.dg-balance; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center; Btn { label: "Open"; clicked => { root.open-url("https://console.deepgram.com/"); } } }
                             }
                         }
                     }
@@ -439,22 +472,6 @@ slint::slint! {
                             KeyBox { name: "Groq"; what: "Cleans up what you say and writes every style. Free to get, and needed for Sondar to work well.";
                                 saved: root.groq-saved; msg: root.groq-msg; ok: root.groq-ok; draft <=> root.groq-draft;
                                 save => { root.save-key("groq"); } get => { root.get-key("groq"); } }
-                        }
-                        Card {
-                            title: "Usage";
-                            HorizontalLayout { spacing: 10px; height: 24px;
-                                Text { text: "This week"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                Text { text: root.week-words + " words, " + root.saved + " of typing saved"; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; }
-                            }
-                            HorizontalLayout { spacing: 10px; height: 24px;
-                                Text { text: "Groq today"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                Text { text: root.groq-left; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                            }
-                            HorizontalLayout { spacing: 10px; height: 28px;
-                                Text { text: "Deepgram credit"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                Text { text: root.dg-balance; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                                VerticalLayout { alignment: center; Btn { label: "Open"; clicked => { root.open-url("https://console.deepgram.com/"); } } }
-                            }
                         }
                         Card {
                             title: "How Sondar behaves";
@@ -837,6 +854,14 @@ fn send_key(hwnd: HWND, t: SharedString) {
     redraw(hwnd);
 }
 
+/// The first lines of a long dictation, cut after a whole word.
+fn short(t: &str) -> String {
+    if t.chars().count() <= 230 { return t.to_string(); }
+    let head: String = t.chars().take(220).collect();
+    let cut = head.rfind(' ').unwrap_or(head.len());
+    format!("{}…", head[..cut].trim_end_matches([',', '.', ' ']))
+}
+
 fn word_model(w: Vec<String>) -> slint::ModelRc<SharedString> {
     slint::ModelRc::new(slint::VecModel::from(w.into_iter().map(SharedString::from).collect::<Vec<_>>()))
 }
@@ -857,7 +882,7 @@ unsafe fn set_glass(hwnd: HWND) {
 }
 
 fn items(v: Vec<(String, String)>) -> slint::ModelRc<Item> {
-    slint::ModelRc::new(slint::VecModel::from(v.into_iter().map(|(w, t)| Item { when: w.into(), text: t.into() }).collect::<Vec<_>>()))
+    slint::ModelRc::new(slint::VecModel::from(v.into_iter().map(|(w, t)| Item { long: t.chars().count() > 230, short: short(&t).into(), when: w.into(), text: t.into() }).collect::<Vec<_>>()))
 }
 
 fn num(n: usize) -> String {

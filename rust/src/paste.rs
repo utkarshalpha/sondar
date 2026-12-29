@@ -97,18 +97,49 @@ pub fn deliver(text: &str) -> bool {
     true
 }
 
-/// Is there somewhere to type? The desktop, the taskbar or nothing focused: no, the card shows the text instead.
+static TARGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn class_of(h: windows_sys::Win32::Foundation::HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(h, buf.as_mut_ptr(), 64) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+fn typable(h: windows_sys::Win32::Foundation::HWND) -> bool {
+    !h.is_null() && !matches!(class_of(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "SondarPill" | "SondarDashboard" | "SondarTray")
+}
+
+/// Remembers the window you are typing in, so the text can go back there even if the Win key
+/// moved the focus to the taskbar in the meantime.
+pub fn remember() {
+    let h = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    if typable(h) {
+        TARGET.store(h as isize, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Is there somewhere to type? If the focus slipped to the taskbar or the desktop, it goes back to
+/// the window you started in. Only when there is none: no, and the card shows the text instead.
 pub fn can_paste() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, SetForegroundWindow};
     unsafe {
         let h = GetForegroundWindow();
-        if h.is_null() {
-            return false;
+        if typable(h) {
+            return true;
         }
-        let mut buf = [0u16; 64];
-        let n = GetClassNameW(h, buf.as_mut_ptr(), 64).max(0) as usize;
-        let c = String::from_utf16_lossy(&buf[..n]);
-        !matches!(c.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "SondarPill" | "SondarDashboard" | "SondarTray")
+        let t = TARGET.load(std::sync::atomic::Ordering::Relaxed) as windows_sys::Win32::Foundation::HWND;
+        let seen = if h.is_null() { "nothing".to_string() } else { class_of(h) };
+        if !t.is_null() && IsWindow(t) != 0 {
+            wait_for_keys();
+            SetForegroundWindow(t);
+            std::thread::sleep(Duration::from_millis(120));
+            if GetForegroundWindow() == t {
+                crate::util::log(&format!("focus was on {seen}: put back on {}", class_of(t)));
+                return true;
+            }
+        }
+        crate::util::log(&format!("nowhere to paste (focus on {seen})"));
+        false
     }
 }
 

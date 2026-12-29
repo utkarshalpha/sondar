@@ -38,8 +38,9 @@ pub enum Act {
 pub enum State {
     Hidden,
     Listening { style: Option<String> },
-    Writing,
-    Pasted { words: usize, note: Option<String> },
+    /// `style`: the style it is being written in, shown as a small grey tag
+    Writing { style: Option<String> },
+    Pasted { words: usize, note: Option<String>, style: Option<String> },
     Notice { icon: Icon, bold: String, dim: String, button: Option<(String, Act)>, secs: u64 },
     Card { title: String, text: String },
     Cancelled,
@@ -300,23 +301,15 @@ struct Pal {
 
 /// Colours, with the pill's glass following Settings > Look: Clear shows the most of what is behind.
 fn palette() -> Pal {
-    let a = [0xA8u32, 0xC8, 0xE0, 0xF5][crate::util::load_json("settings.json")["glass"].as_i64().unwrap_or(2).clamp(0, 3) as usize];
-    let mut p = palette_solid();
-    p.bg = (a << 24) | (p.bg & 0x00FF_FFFF);
-    p
+    palette_solid()
 }
 
 fn palette_solid() -> Pal {
-    if crate::dashboard::system_dark() {
-        // the dashboard's own colours: deep blue-grey glass, soft white text, Sondar blue
-        Pal { bg: 0xF21C2030, edge: 0x26FFFFFF, ink: 0xFFF5F7FF, dim: 0xB3EEF2FF, bars: 0xFF7FA2FF, ghost: 0x1CFFFFFF }
-    } else {
-        Pal { bg: 0xF8F3F6FF, edge: 0x220B1533, ink: 0xFF0B1533, dim: 0xA60B1533, bars: 0xFF2F6BF0, ghost: 0x140E1A3A }
-    }
+    // solid ink in light and dark alike, so the desktop never shows through; Sondar blue only in the wave
+    Pal { bg: 0xFF111216, edge: 0x1AFFFFFF, ink: 0xFFFFFFFF, dim: 0x8CFFFFFF, bars: 0xFF4C8DFF, ghost: 0x1FFFFFFF }
 }
 const BLUE: u32 = 0xFF2F6BF0;
 const GREEN: u32 = 0xFF2BB673;
-const AMBER: u32 = 0xFFE9A23B;
 const RED: u32 = 0xFFE5484D;
 
 // ------------------------------------------------------------------ the window's own state (pill thread only)
@@ -332,6 +325,8 @@ struct Ui {
     t0: Instant,
     serial: u64,
     pal: Pal,
+    /// what was on show, so it fades out whole instead of shrinking to a sliver
+    last: Option<(State, String, bool, Instant)>,
 }
 
 thread_local! {
@@ -383,7 +378,7 @@ fn tail_fit(r: &Res, s: &str, k: u8, maxw: f32) -> (String, bool) {
 fn icon_color(i: Icon) -> u32 {
     match i {
         Icon::Ok => GREEN,
-        Icon::Warn => AMBER,
+        Icon::Warn => 0x8CFFFFFF,
         Icon::Err => RED,
     }
 }
@@ -398,7 +393,7 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
             if !live.trim().is_empty() {
                 v.push(It::Txt { s: live.trim().to_string(), k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: false });
             } else if offline {
-                v.push(It::Txt { s: s("Offline. Recording, sends when you stop"), k: 0, color: AMBER, maxw: 300.0, fade: false, shimmer: false });
+                v.push(It::Txt { s: s("Offline. Recording, sends when you stop"), k: 0, color: p.dim, maxw: 300.0, fade: false, shimmer: false });
             } else {
                 v.push(It::Txt { s: s("Listening"), k: 0, color: p.dim, maxw: 300.0, fade: false, shimmer: false });
             }
@@ -411,17 +406,24 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
             let _ = since;
             (v, 12.0, 14.0)
         }
-        State::Writing => {
+        State::Writing { style } => {
             let t = if live.trim().is_empty() { s("Writing") } else { live.trim().to_string() };
+            if let Some(st) = style {
+                return (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: true }, It::Gap(10.0), It::Tag(st.clone())], 14.0, 14.0);
+            }
             (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: true }], 14.0, 14.0)
         }
-        State::Pasted { words, note } => {
-            let mut v = vec![It::Ico(Icon::Ok), It::Gap(8.0), It::Txt { s: s("Pasted"), k: 0, color: p.ink, maxw: 200.0, fade: false, shimmer: false }, It::Gap(6.0)];
+        State::Pasted { words, note, style } => {
+            let mut v = vec![It::Txt { s: s("Pasted"), k: 0, color: p.ink, maxw: 200.0, fade: false, shimmer: false }, It::Gap(6.0)];
             match note {
                 Some(n) => v.push(It::Txt { s: n.clone(), k: 0, color: p.dim, maxw: 300.0, fade: false, shimmer: false }),
                 None => v.push(It::Txt { s: format!("{words} word{}", if *words == 1 { "" } else { "s" }), k: 2, color: p.dim, maxw: 120.0, fade: false, shimmer: false }),
             }
-            (v, 13.0, 14.0)
+            if let Some(st) = style {
+                v.push(It::Gap(8.0));
+                v.push(It::Tag(st.clone()));
+            }
+            (v, 16.0, 16.0)
         }
         State::Notice { icon, bold, dim, button, .. } => {
             let mut v = vec![It::Ico(*icon), It::Gap(8.0), It::Txt { s: bold.clone(), k: 0, color: p.ink, maxw: 280.0, fade: false, shimmer: false }];
@@ -447,9 +449,17 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
 
 /// Draws the current state into a fresh buffer and hands it to Windows. Returns false when nothing to show.
 unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
-    let (state, live, offline, since) = with(|sh| (sh.state.clone(), sh.live.clone(), sh.offline, sh.since));
-    if matches!(state, State::Hidden) && ui.vis <= 0.0 {
-        return false;
+    let (mut state, mut live, mut offline, mut since) = with(|sh| (sh.state.clone(), sh.live.clone(), sh.offline, sh.since));
+    if matches!(state, State::Hidden) {
+        match (&ui.last, ui.vis > 0.0) {
+            (Some(l), true) => (state, live, offline, since) = l.clone(),
+            _ => {
+                ui.last = None;
+                return false;
+            }
+        }
+    } else {
+        ui.last = Some((state.clone(), live.clone(), offline, since));
     }
     let sc = ui.anchor.2;
     if ui.res.as_ref().map(|r| r.scale) != Some(sc) {
@@ -521,25 +531,13 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     rrect(g, x0, y0, pw, ph, radius, p.bg, p.edge, 1.0 * sc);
 
     if let Some((title, _)) = card {
-        // ---- copied: one small row that says so and leaves by itself; the ring round the X is the time left
+        // ---- copied: one small row that says so, and an X to close it
         let cy = y0 + ph / 2.0;
-        draw_icon(g, r, Icon::Ok, x0 + 14.0 * sc, cy - 3.5 * sc, sc);
-        text(g, &title, r.bold, r.one, RectF { x: x0 + 29.0 * sc, y: y0, w: pw, h: ph }, p.ink);
+        text(g, &title, r.reg, r.one, RectF { x: x0 + 16.0 * sc, y: y0, w: pw, h: ph }, p.ink);
         let d = 22.0 * sc;
         let (bx, by) = (x0 + pw - 7.0 * sc - d, cy - d / 2.0);
-        let left = (1.0 - since.elapsed().as_secs_f32() / CARD_SECS).clamp(0.0, 1.0);
         let mut pen = std::ptr::null_mut();
-        GdipCreatePen1(p.ghost, 2.0 * sc, 2, &mut pen);
-        GdipDrawArc(g, pen, bx + sc, by + sc, d - 2.0 * sc, d - 2.0 * sc, 0.0, 360.0);
-        GdipDeletePen(pen);
-        GdipCreatePen1(BLUE, 2.0 * sc, 2, &mut pen);
-        GdipSetPenStartCap(pen, 2);
-        GdipSetPenEndCap(pen, 2);
-        if left > 0.0 {
-            GdipDrawArc(g, pen, bx + sc, by + sc, d - 2.0 * sc, d - 2.0 * sc, -90.0, 360.0 * left);
-        }
-        GdipDeletePen(pen);
-        GdipCreatePen1(with_alpha(p.ink, 0.75), 1.5 * sc, 2, &mut pen);
+        GdipCreatePen1(with_alpha(p.ink, 0.6), 1.5 * sc, 2, &mut pen);
         let (mx, my, k) = (bx + d / 2.0, cy, 3.5 * sc);
         GdipDrawLine(g, pen, mx - k, my - k, mx + k, my + k);
         GdipDrawLine(g, pen, mx - k, my + k, mx + k, my - k);
@@ -682,7 +680,7 @@ fn act(a: Act) {
             notice(Icon::Ok, "Copied.", "", None, 2);
         }
         Act::Retry(path) => {
-            show(State::Writing);
+            show(State::Writing { style: None });
             std::thread::spawn(move || crate::retry_unsent(&path));
         }
     }
@@ -734,7 +732,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     let drawn = paint(hwnd, ui);
-                    let animating = matches!(st, State::Listening { .. } | State::Writing | State::Card { .. });
+                    let animating = matches!(st, State::Listening { .. } | State::Writing { .. } | State::Card { .. });
                     if ui.vis <= 0.0 && ui.target <= 0.0 || !drawn {
                         ShowWindow(hwnd, SW_HIDE);
                         KillTimer(hwnd, 1);
@@ -822,7 +820,7 @@ pub fn start() {
             inst,
             std::ptr::null(),
         );
-        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette() };
+        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last: None };
         place(&mut ui);
         UI.with(|u| *u.borrow_mut() = Some(ui));
         HWND_PILL.store(hwnd as isize, Ordering::SeqCst);

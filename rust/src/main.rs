@@ -140,9 +140,9 @@ fn main() {
                     log(&format!("could not start: {e}"));
                     util::sound("error");
                     if e.contains("key") {
-                        pill::notice(pill::Icon::Err, "Add your Deepgram key to start.", "", Some(("Add key", pill::Act::History)), 8);
+                        pill::notice(pill::Icon::Err, "Add your Deepgram key in Settings", "", None, 6);
                     } else {
-                        pill::notice(pill::Icon::Err, "Microphone not found.", "", Some(("Settings", pill::Act::MicSettings)), 8);
+                        pill::notice(pill::Icon::Err, "No microphone found", "", None, 5);
                     }
                 }
             },
@@ -168,6 +168,7 @@ fn main() {
 }
 
 fn begin(styled: bool) -> Result<Session, String> {
+    paste::remember(); // the box you are typing in
     let key = crate::util::key("deepgram");
     if key.is_empty() {
         return Err("no Deepgram key in Settings".into());
@@ -190,10 +191,11 @@ fn begin(styled: bool) -> Result<Session, String> {
 fn finish(s: Session) {
     let stopped = Instant::now();
     util::sound("stop");
+    paste::remember(); // if you clicked into another box while talking, that one
     s.stop.store(true, Ordering::SeqCst);
     drop(s._mic); // mic off at once
     crate::audio::LEVEL.store(0, Ordering::Relaxed);
-    pill::show(pill::State::Writing);
+    pill::show(pill::State::Writing { style: s.styled.then(|| styles::label(&styles::current())) });
     let out = s.worker.join().ok().flatten();
     let Some(out) = out else {
         log("no result");
@@ -237,23 +239,23 @@ fn finish(s: Session) {
     if text.is_empty() {
         util::sound("error");
         if let Some(f) = saved {
-            pill::notice(pill::Icon::Err, "No internet.", "Recording saved.", Some(("Retry", pill::Act::Retry(f.to_string_lossy().into()))), 20);
+            pill::notice(pill::Icon::Err, "No internet", "saved", Some(("Retry", pill::Act::Retry(f.to_string_lossy().into()))), 20);
             return;
         }
         let peak = audio::PEAK.load(Ordering::Relaxed);
         log(&format!("nothing heard (mic peak {peak} of 32767)"));
-        let hint = if peak < 1500 { "Check your mic." } else { "Try a bit closer." };
-        pill::notice(pill::Icon::Warn, "Nothing heard.", hint, Some(("Settings", pill::Act::SoundSettings)), 6);
+        let hint = if peak < 1500 { "check your mic" } else { "try a bit closer" };
+        pill::notice(pill::Icon::Warn, "Nothing heard", hint, None, 4);
         return;
     }
     let busy = polish::WHY.load(Ordering::Relaxed) != polish::OK;
     if paste::can_paste() && paste::deliver(&text) {
         let note = busy.then(|| "as spoken, clean-up unavailable".to_string());
-        pill::show(pill::State::Pasted { words: text.split_whitespace().count(), note });
+        pill::show(pill::State::Pasted { words: text.split_whitespace().count(), note, style: s.styled.then(|| styles::label(&styles::current())) });
     } else {
         paste::copy(&text);
         log("nowhere to paste: showed the card");
-        pill::show(pill::State::Card { title: "Copied. Press Ctrl + V to paste.".into(), text: text.clone() });
+        pill::show(pill::State::Card { title: "Copied".into(), text: text.clone() });
     }
     history::remember(&text);
     history::add_usage(stopped.duration_since(s.started).as_secs_f32());
@@ -291,13 +293,13 @@ pub fn retry_unsent(path: &str) {
             history::remember(&text);
             let _ = std::fs::remove_file(path);
             log("unsent recording sent");
-            pill::show(pill::State::Card { title: "Sent and copied. Press Ctrl + V.".into(), text });
+            pill::show(pill::State::Card { title: "Sent and copied".into(), text });
         }
         Some(_) => {
             let _ = std::fs::remove_file(path);
-            pill::notice(pill::Icon::Warn, "Nothing heard.", "The recording was silent.", None, 5);
+            pill::notice(pill::Icon::Warn, "Nothing heard", "", None, 4);
         }
-        None => pill::notice(pill::Icon::Err, "Still offline.", "Recording saved.", Some(("Retry", pill::Act::Retry(path.to_string()))), 20),
+        None => pill::notice(pill::Icon::Err, "Still offline", "saved", Some(("Retry", pill::Act::Retry(path.to_string()))), 20),
     }
 }
 
@@ -322,27 +324,27 @@ fn pill_demo() {
     pill::live("please share the deck before friday");
     talk(0);
     wait();
-    pill::show(State::Writing);
+    pill::show(State::Writing { style: Some("Prompt".into()) });
     pill::live("Kal ki meeting mein thoda late ho jaunga.");
     wait();
-    pill::show(State::Pasted { words: 12, note: None });
+    pill::show(State::Pasted { words: 12, note: None, style: Some("Prompt".into()) });
     wait();
-    pill::show(State::Card { title: "Copied. Press Ctrl + V to paste.".into(), text: "Kal ki meeting mein thoda late ho jaunga, please text bhej dena before 5 baje aur Rahul ko bhi bata dena.".into() });
+    pill::show(State::Card { title: "Copied".into(), text: "Kal ki meeting mein thoda late ho jaunga, please text bhej dena before 5 baje aur Rahul ko bhi bata dena.".into() });
     wait();
-    pill::notice(Icon::Err, "No internet.", "Recording saved.", Some(("Retry", Act::Retry(String::new()))), 20);
+    pill::notice(Icon::Err, "No internet", "saved", Some(("Retry", Act::Retry(String::new()))), 20);
     wait();
     pill::show(State::Listening { style: None });
     pill::offline();
     wait();
-    pill::notice(Icon::Warn, "Nothing heard.", "Check your mic.", Some(("Settings", Act::SoundSettings)), 6);
+    pill::notice(Icon::Warn, "Nothing heard", "check your mic", None, 4);
     wait();
-    pill::notice(Icon::Err, "Microphone not found.", "", Some(("Settings", Act::MicSettings)), 8);
+    pill::notice(Icon::Err, "No microphone found", "", None, 5);
     wait();
-    pill::show(State::Pasted { words: 30, note: Some("as spoken, clean-up unavailable".into()) });
+    pill::show(State::Pasted { words: 30, note: Some("as spoken, clean-up unavailable".into()), style: None });
     wait();
     pill::show(State::Cancelled);
     wait();
-    pill::notice(Icon::Err, "Add your Deepgram key to start.", "", Some(("Add key", Act::History)), 8);
+    pill::notice(Icon::Err, "Add your Deepgram key in Settings", "", None, 6);
     wait();
     log(&format!("pill demo done, {} MB", memory_mb()));
 }

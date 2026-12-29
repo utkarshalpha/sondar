@@ -130,3 +130,8 @@ exe              about 7.3 MB
 - Kept: Settings > Usage shows words this week, Groq clean-ups left today, and the real Deepgram balance (the key has admin rights). Clean-up on/off switch in Settings.
 - Speech is Deepgram only, no backup service.
 - Lesson: keep it simple, one thing at a time; never reinstall while the user is recording (check the log first).
+- Pill is now solid black in light and dark (no glass), Sondar blue only in the wave. No green dot on Pasted, no yellow text. Copied shows just "Copied" and an X (no ring, no Ctrl V text). Problem messages are one short line; only a saved recording keeps a Retry button.
+- The style shows as a small grey word on Writing and Pasted when Ctrl + Shift + Win was used, at the start or at the end.
+- The pill fades out whole (it used to shrink to a thin sliver first).
+- Paste: Sondar remembers the window you were typing in; if the Win key left the focus on the taskbar, it goes back there before pasting. The log says which window it saw.
+- History: long dictations show 3 lines with "Show all". Usage has its own tab.

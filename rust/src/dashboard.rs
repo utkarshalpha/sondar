@@ -303,7 +303,7 @@ slint::slint! {
                                                 Text { text: "Sondar writes"; font-size: 11px; font-weight: 700; color: T.blue; }
                                                 Text { text: "I think we should push the release to Friday."; font-size: 13.5px; font-weight: 600; color: #0B1533; wrap: word-wrap; } } }
                                     }
-                                    if root.ram != "": Text { text: "Light on your PC: " + root.ram + " of memory in the background. Apps built on a browser engine usually take 150 MB or more."; font-size: 11.5px; color: #ffffffb8; wrap: word-wrap; }
+                                    if root.ram != "": Text { text: "Light on your PC: uses " + root.ram + " of memory in the background."; font-size: 11.5px; color: #ffffffb8; wrap: word-wrap; }
                                 }
                             }
                             HorizontalLayout {

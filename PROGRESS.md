@@ -106,7 +106,7 @@ exe              about 7.3 MB
 - Logo is now "Wave": one blue voice wave, no box. A bolder line is drawn for the 16 to 24 px tray sizes.
 
 ## 2026-12-29 (late night)
-- Home leads with what Sondar is for: the banner shows "You say" next to "Sondar writes" (clean-up is always on). It also shows how much memory the background app is using, read live from Windows, next to the usual size of apps built on a browser engine.
+- Home leads with what Sondar is for: the banner shows "You say" next to "Sondar writes" (clean-up is always on). It also shows how much memory the background app is using, read live from Windows.
 - Styles: the Clean card is gone (it was never a choice). Formal, Prompt, Gen Z and Custom sit in two rows.
 - The side menu ends with "Free and open source / Made by Utkarsh Tiwari" and a Star on GitHub link.
 - The dashboard opens at 900 x 620.

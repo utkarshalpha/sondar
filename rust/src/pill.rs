@@ -159,7 +159,8 @@ const HIGH: f32 = 32.0;
 const ROOM: f32 = 14.0;
 /// how wide your words may get: about five of them
 const WORDS_W: f32 = 165.0;
-const SHADOW: f32 = 14.0;
+// No shadow: on a light window the black pill stands out by itself, on a dark one its thin light edge does it, and a
+// shadow's see-through pixels would swallow clicks meant for your app.
 
 fn alpha(c: u32, a: f32) -> u32 {
     (((c >> 24) as f32 * a.clamp(0.0, 1.0)).round() as u32) << 24 | (c & 0x00FF_FFFF)
@@ -435,7 +436,6 @@ fn row(state: &State, live: &str, offline: bool, age: f32) -> Vec<It> {
 
 struct Drawn {
     c: Canvas,
-    /// the pill itself, without its shadow
     body: Area,
     buttons: Vec<(Area, Act)>,
 }
@@ -464,7 +464,7 @@ fn draw(state: &State, live: &str, offline: bool, age: f32, level: f32, t: f32, 
             It::Gap(g) => px(*g),
         })
         .collect();
-    let (h, m) = (px(HIGH), px(SHADOW));
+    let h = px(HIGH);
     // round things sit in the round end with the same room above, below and beside them
     let right = match items.last()? {
         It::Button(..) => ((h - px(24.0)) / 2.0).round(),
@@ -472,25 +472,18 @@ fn draw(state: &State, live: &str, offline: bool, age: f32, level: f32, t: f32, 
         _ => px(ROOM),
     };
     let w = px(ROOM) + widths.iter().sum::<f32>() + right;
-    let body = Area { x: m, y: m, w, h };
-    let (cw, ch) = ((w + m * 2.0) as i32, (h + m * 2.0) as i32);
-    let mut c = Canvas { pic: Sheet::new(cw, ch)?, ink: Sheet::new(cw, ch)? };
+    let body = Area { x: 0.0, y: 0.0, w, h };
+    let mut c = Canvas { pic: Sheet::new(w as i32, h as i32)?, ink: Sheet::new(w as i32, h as i32)? };
 
-    // ---- shadow, body, a hairline around it
-    let all = Area { x: 0.0, y: 0.0, w: cw as f32, h: ch as f32 };
-    let under = Area { y: m + px(3.0), ..body };
-    c.paint(all, 0x33000000, |x, y| {
-        let k = 1.0 - box_edge(x, y, under, h / 2.0).max(0.0) / (10.0 * sc);
-        k.max(0.0) * k.max(0.0)
-    });
+    // ---- body, a hairline around it
     c.paint(body, BG, |x, y| smooth(box_edge(x, y, body, h / 2.0)));
     let hair = sc.max(1.0) / 2.0;
     c.paint(body, EDGE, |x, y| smooth((box_edge(x, y, body, h / 2.0) + hair).abs() - hair));
 
     // ---- the row
     let mut buttons = Vec::new();
-    let mut x = m + px(ROOM);
-    let cy = m + h / 2.0;
+    let mut x = px(ROOM);
+    let cy = h / 2.0;
     let base = (cy + f.base).round();
     for (it, &iw) in items.iter().zip(&widths) {
         // a soft light gliding over words that are being written
@@ -531,7 +524,7 @@ fn draw(state: &State, live: &str, offline: bool, age: f32, level: f32, t: f32, 
                 let (mx, r, k) = (x + iw / 2.0, iw / 2.0 - 1.5 * sc, 3.5 * sc);
                 let a = Area { x, y: cy - iw / 2.0, w: iw, h: iw };
                 // the whole end of the pill takes the click, not just the small X
-                let target = Area { x: x - px(4.0), y: m, w: m + w - x + px(4.0), h };
+                let target = Area { x: x - px(4.0), y: 0.0, w: w - x + px(4.0), h };
                 c.paint(a, GHOST, |x, y| smooth((len(x - mx, y - cy) - r).abs() - sc));
                 if *left > 0.0 {
                     c.paint(a, BLUE, |x, y| smooth(ring_edge(x - mx, y - cy, r, *left) - sc));
@@ -599,7 +592,7 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     // it comes up 4 px while it fades in
     let e = ui.vis * ui.vis * (3.0 - 2.0 * ui.vis);
     let (w, h) = (d.c.pic.w, d.c.pic.h);
-    let pos = POINT { x: ui.anchor.0 - w / 2, y: ui.anchor.1 - h - (4.0 * sc) as i32 + ((1.0 - e) * 4.0 * sc) as i32 + d.body.y as i32 };
+    let pos = POINT { x: ui.anchor.0 - w / 2, y: ui.anchor.1 - h - (4.0 * sc) as i32 + ((1.0 - e) * 4.0 * sc) as i32 };
     let (size, src) = (SIZE { cx: w, cy: h }, POINT { x: 0, y: 0 });
     let blend = BLENDFUNCTION { BlendOp: 0, BlendFlags: 0, SourceConstantAlpha: (e * 255.0) as u8, AlphaFormat: 1 };
     UpdateLayeredWindow(hwnd, std::ptr::null_mut(), &pos, &size, d.c.pic.dc, &src, 0, &blend, ULW_ALPHA);

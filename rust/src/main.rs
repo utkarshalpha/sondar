@@ -158,11 +158,11 @@ fn begin(styled: bool) -> Result<Session, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     let (s2, c2) = (stop.clone(), cancel.clone());
     let worker = thread::spawn(move || deepgram::run(&key, lang, audio_rx, s2, c2, started));
-    util::sound("start");
     log(&format!("listening ({lang}{})", if styled { ", style" } else { "" }));
     let style = styled.then(|| match util::load_json("settings.json")["mode"].as_str().unwrap_or("formal") {
         "prompt" => "Prompt".to_string(),
         "genz" => "Gen Z".to_string(),
+        "custom" => "Custom".to_string(),
         _ => "Formal".to_string(),
     });
     pill::show(pill::State::Listening { style });

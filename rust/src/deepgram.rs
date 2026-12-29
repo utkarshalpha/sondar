@@ -101,13 +101,14 @@ fn drain(ws: &mut Ws, finals: &mut Vec<String>, first: &mut Option<u128>, t0: In
                     }
                     *end = v["start"].as_f64().unwrap_or(0.0) + v["duration"].as_f64().unwrap_or(0.0);
                 }
-                // the pill shows the last few sentences, still-changing words included
-                let mut shown: Vec<&str> = finals.iter().rev().take(6).map(|s| s.as_str()).collect();
+                // the pill shows only your last few words, still-changing ones included: a glance, not a page
+                let mut shown: Vec<&str> = finals.iter().rev().take(2).map(|s| s.as_str()).collect();
                 shown.reverse();
                 if !fin && !words.is_empty() {
                     shown.push(words);
                 }
-                let line = shown.join(" ");
+                let all_words: Vec<&str> = shown.iter().flat_map(|s| s.split_whitespace()).collect();
+                let line = all_words[all_words.len().saturating_sub(5)..].join(" ");
                 crate::pill::live(&if lang == "hi" { crate::hinglish::hinglish(&line) } else { line });
             }
             Ok(Message::Close(c)) => {

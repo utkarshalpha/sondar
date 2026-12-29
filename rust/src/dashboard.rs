@@ -115,11 +115,11 @@ slint::slint! {
         callback picked(string);
         height: 32px; border-radius: 9px; background: T.chip; horizontal-stretch: 1;
         HorizontalLayout { padding: 3px; spacing: 3px;
-            for k[i] in ["formal", "prompt", "genz"]: Rectangle {
+            for k[i] in ["formal", "prompt", "genz", "custom"]: Rectangle {
                 border-radius: 7px; background: k == root.value ? T.blue : (sa.has-hover ? T.chiphover : transparent);
                 animate background { duration: 120ms; }
                 sa := TouchArea { clicked => { root.picked(k); } }
-                Text { text: ["Formal", "Prompt", "Gen Z"][i]; font-size: 12.5px; font-weight: 700; color: k == root.value ? #ffffff : T.ink; }
+                Text { text: ["Formal", "Prompt", "Gen Z", "Custom"][i]; font-size: 12.5px; font-weight: 700; color: k == root.value ? #ffffff : T.ink; }
             }
         }
     }
@@ -225,6 +225,9 @@ slint::slint! {
         callback add-word();
         callback remove-word(int);
         callback copy-link();
+        in-out property <string> custom;
+        in property <string> custom-saved;
+        callback save-custom();
         in property <string> dg-saved;
         in property <string> groq-saved;
         in-out property <string> dg-draft;
@@ -260,7 +263,6 @@ slint::slint! {
                         Nav { label: "Styles"; on: root.page == 2; clicked => { root.page = 2; } }
                         Nav { label: "Dictionary"; on: root.page == 3; clicked => { root.page = 3; } }
                         Nav { label: "Settings"; on: root.page == 4; clicked => { root.page = 4; } }
-                        Nav { label: "Invite a friend"; on: root.page == 5; clicked => { root.page = 5; } }
                         Rectangle {}
                     }
                 }
@@ -315,7 +317,7 @@ slint::slint! {
                                         Seg { value: root.mode; picked(m) => { root.pick-style(m); } }
                                     }
                                     HorizontalLayout { spacing: 10px; Rectangle { width: 124px; }
-                                    Text { horizontal-stretch: 1; text: root.mode == "prompt" ? "Prompt: turns what you say into a clear prompt for AI tools." : root.mode == "genz" ? "Gen Z: lowercase, casual, short." : "Formal: polite and clear, for email and work chat."; font-size: 12px; color: T.sub; wrap: word-wrap; } }
+                                    Text { horizontal-stretch: 1; text: root.mode == "prompt" ? "Prompt: turns what you say into a clear prompt for AI tools." : root.mode == "genz" ? "Gen Z: lowercase, casual, short." : root.mode == "custom" ? "Custom: written the way you describe on the Styles page." : "Formal: polite and clear, for email and work chat."; font-size: 12px; color: T.sub; wrap: word-wrap; } }
                                     HorizontalLayout { spacing: 10px; height: 28px;
                                         HorizontalLayout { width: 124px; alignment: start; KeyS { t: "Esc"; } }
                                         Text { text: "Cancel"; font-weight: 700; color: T.ink; vertical-alignment: center; }
@@ -391,15 +393,24 @@ slint::slint! {
                                 Text { text: s.text; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; }
                             }
                         }
+                        Card {
+                            title: "Share Sondar";
+                            HorizontalLayout { spacing: 10px; height: 30px;
+                                Text { text: "github.com/utkarshalpha/sondar"; color: T.sub; vertical-alignment: center; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center; Btn { label: root.copied ? "Copied" : "Copy link"; clicked => { root.copy-link(); } } }
+                            }
+                        }
                     }
                     }
                     // Styles
-                    if root.page == 2: VerticalLayout {
+                    if root.page == 2: stf := Flickable {
+                        content-height: stv.preferred-height;
+                        stv := VerticalLayout { width: stf.width;
                         padding: 14px; spacing: 12px; alignment: start;
                         Text { text: "Styles"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Ctrl + Win always writes Clean. Ctrl + Shift + Win writes in the style you pick here."; color: T.sub; }
+                        Text { text: "Ctrl + Win writes Clean. Ctrl + Shift + Win writes in the style you pick here."; color: T.sub; }
                         HorizontalLayout { spacing: 12px;
-                            Example { name: "Clean"; keys: "Always on"; fixed: true;
+                            Example { name: "Clean"; keys: "Ctrl + Win"; fixed: true;
                                 said: "um so I think we should uh push the release to friday you know";
                                 wrote: "I think we should push the release to Friday."; }
                             Example { name: "Formal"; on: root.mode == "formal"; clicked => { root.pick-style("formal"); }
@@ -412,14 +423,38 @@ slint::slint! {
                                 wrote: "Fix the login button on mobile.\n- Make it work on small screens.\n- Show a loading state while signing in."; }
                             Example { name: "Gen Z"; on: root.mode == "genz"; clicked => { root.pick-style("genz"); }
                                 said: "I'm running late, I'll reach in ten minutes, sorry";
-                                wrote: "running late ngl, there in 10 sorry"; }
+                                wrote: "running late ngl, there in 10 sorry 🥲"; }
                         }
+                        Rectangle {
+                            background: cu.has-hover ? T.chiphover : T.card; border-radius: 12px;
+                            border-width: root.mode == "custom" ? 2px : 1px; border-color: root.mode == "custom" ? T.blue : T.edge;
+                            cu := TouchArea { clicked => { root.pick-style("custom"); } }
+                            VerticalLayout { padding: 16px; spacing: 8px;
+                                HorizontalLayout {
+                                    Text { text: "Custom"; font-size: 17px; font-weight: 700; color: T.ink; }
+                                    Text { text: root.mode == "custom" ? "✓  In use" : "Use this"; horizontal-alignment: right; vertical-alignment: center; font-size: 12px; font-weight: 700; color: root.mode == "custom" ? T.blue : T.sub; }
+                                }
+                                Text { text: "Describe how it should sound"; font-size: 11px; font-weight: 700; color: T.sub; }
+                                HorizontalLayout { spacing: 8px; height: 38px;
+                                    Rectangle { border-radius: 9px; background: T.chip; border-width: ci.has-focus ? 2px : 1px; border-color: ci.has-focus ? T.blue : T.edge;
+                                        TouchArea { clicked => { ci.focus(); } }
+                                        ci := TextInput { x: 12px; width: parent.width - 24px; height: parent.height; vertical-alignment: center; single-line: true;
+                                            text <=> root.custom; font-size: 13.5px; color: T.ink; accepted => { root.save-custom(); } }
+                                        if root.custom == "": Text { x: 13px; height: parent.height; vertical-alignment: center; text: "For example: short and friendly LinkedIn posts, no emojis"; color: T.sub; }
+                                    }
+                                    Rectangle { width: 96px; border-radius: 9px; background: root.custom == root.custom-saved ? T.chip : (cs.has-hover ? #2559D9 : T.blue);
+                                        cs := TouchArea { clicked => { root.save-custom(); } }
+                                        Text { text: root.custom == root.custom-saved && root.custom != "" ? "Saved" : "Save"; color: root.custom == root.custom-saved ? T.sub : #ffffff; font-weight: 700; } }
+                                }
+                            }
+                        }
+                    }
                     }
                     // Dictionary
                     if root.page == 3: VerticalLayout {
                         padding: 14px; spacing: 12px; alignment: start;
                         Text { text: "Dictionary"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Names and words Sondar should always spell your way."; color: T.sub; }
+                        Text { text: "Words Sondar gets wrong, like names. Add them once and they are spelled right every time."; color: T.sub; }
                         Card {
                             HorizontalLayout { spacing: 8px; height: 40px;
                                 Rectangle { border-radius: 9px; background: T.chip; border-width: inp.has-focus ? 2px : 1px; border-color: inp.has-focus ? T.blue : T.edge;
@@ -439,29 +474,6 @@ slint::slint! {
                             for w[i] in root.words: HorizontalLayout { spacing: 10px; height: 30px;
                                 Text { text: w; font-size: 14px; font-weight: 600; color: T.ink; vertical-alignment: center; }
                                 VerticalLayout { alignment: center; Btn { label: "Remove"; clicked => { root.remove-word(i); } } }
-                            }
-                        }
-                    }
-                    // Invite a friend
-                    if root.page == 5: VerticalLayout {
-                        padding: 14px; spacing: 12px; alignment: start;
-                        Text { text: "Invite a friend"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Sondar is free. Send the link to anyone on Windows."; color: T.sub; }
-                        Card {
-                            HorizontalLayout { spacing: 8px; height: 38px;
-                                Rectangle { border-radius: 9px; background: T.chip; border-width: 1px; border-color: T.edge;
-                                    Text { x: 12px; height: parent.height; vertical-alignment: center; text: "github.com/utkarshalpha/sondar"; color: T.ink; } }
-                                Rectangle { width: 110px; border-radius: 9px; background: cb.has-hover ? #2559D9 : T.blue;
-                                    cb := TouchArea { clicked => { root.copy-link(); } }
-                                    Text { text: root.copied ? "Copied" : "Copy link"; color: #ffffff; font-weight: 700; } }
-                            }
-                        }
-                        Card {
-                            title: "How they start";
-                            for s[i] in ["Open the link and download Sondar.", "Follow the short setup on that page.", "Press Ctrl + Win anywhere and talk."]: HorizontalLayout { spacing: 10px; height: 28px;
-                                VerticalLayout { alignment: center; Rectangle { width: 24px; height: 24px; border-radius: 12px; background: T.blue;
-                                    Text { text: i + 1; color: #ffffff; font-weight: 700; font-size: 12px; } } }
-                                Text { text: s; color: T.ink; vertical-alignment: center; }
                             }
                         }
                     }
@@ -794,6 +806,9 @@ fn fill(app: &App) {
     app.set_history(items(all.iter().map(|e| (when(e), e.text.clone())).collect()));
     let s = crate::util::load_json("settings.json");
     app.set_mode(s["mode"].as_str().unwrap_or("formal").into());
+    let custom: String = s["custom"].as_str().unwrap_or("").into();
+    app.set_custom_saved(custom.clone().into());
+    app.set_custom(custom.into());
     let speak = match s["speak"].as_str().unwrap_or("en") { "hinglish" => "Hinglish", "mixed" => "Hindi + English", _ => "English" };
     let mic = s["mic"].as_str().filter(|m| !m.is_empty()).unwrap_or("Windows default");
     let polish = if !crate::util::key("groq").is_empty() { "On" } else { "Off: no Groq key" };
@@ -859,6 +874,19 @@ pub fn run(measure: bool) {
                 let hwnd = HWND_MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND;
                 a.global::<T>().set_glass(g);
                 redraw(hwnd);
+            }
+        });
+        let weak = app.as_weak();
+        app.on_save_custom(move || {
+            if let Some(a) = weak.upgrade() {
+                let t: String = a.get_custom().trim().chars().take(600).collect();
+                crate::util::save_setting("custom", serde_json::json!(t));
+                if !t.is_empty() {
+                    crate::util::save_setting("mode", serde_json::json!("custom"));
+                    a.set_mode("custom".into());
+                }
+                a.set_custom(t.clone().into());
+                a.set_custom_saved(t.into());
             }
         });
         let weak = app.as_weak();
@@ -956,8 +984,8 @@ pub fn run(measure: bool) {
         let mut wa: RECT = std::mem::zeroed();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as _, 0);
         let (aw, ah) = (wa.right - wa.left, wa.bottom - wa.top);
-        let w = ((1100.0 * scale) as i32).min(aw * 92 / 100);
-        let h = ((720.0 * scale) as i32).min(ah * 92 / 100);
+        let w = ((960.0 * scale) as i32).min(aw * 92 / 100);
+        let h = ((640.0 * scale) as i32).min(ah * 92 / 100);
         SetWindowPos(hwnd, std::ptr::null_mut(), wa.left + (aw - w) / 2, wa.top + (ah - h) / 2, w, h, SWP_NOZORDER | SWP_FRAMECHANGED);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);

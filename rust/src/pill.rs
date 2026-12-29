@@ -395,7 +395,7 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
         State::Listening { style } => {
             let mut v = vec![It::Bars, It::Gap(9.0)];
             if !live.trim().is_empty() {
-                v.push(It::Txt { s: live.trim().to_string(), k: 0, color: p.ink, maxw: 300.0, fade: true, shimmer: false });
+                v.push(It::Txt { s: live.trim().to_string(), k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: false });
             } else if offline {
                 v.push(It::Txt { s: s("Offline. Recording, sends when you stop"), k: 0, color: AMBER, maxw: 300.0, fade: false, shimmer: false });
             } else {
@@ -412,7 +412,7 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
         }
         State::Writing => {
             let t = if live.trim().is_empty() { s("Writing") } else { live.trim().to_string() };
-            (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 320.0, fade: true, shimmer: true }], 14.0, 14.0)
+            (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: true }], 14.0, 14.0)
         }
         State::Pasted { words, note } => {
             let mut v = vec![It::Ico(Icon::Ok), It::Gap(8.0), It::Txt { s: s("Pasted"), k: 0, color: p.ink, maxw: 200.0, fade: false, shimmer: false }, It::Gap(6.0)];

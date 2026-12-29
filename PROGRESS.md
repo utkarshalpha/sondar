@@ -96,3 +96,11 @@ exe              about 7.3 MB
 - Live text no longer freezes when Deepgram drops the link mid-dictation: the app reconnects and resends only the audio after the last finished words.
 - New logo: "Voice cut" (option A), a rounded square split by a voice wave, in the app blue #2F6BF0, drawn sharp at every icon size. Checked with a Google image search: the plain cut S was already used by Zof AI, SEEB and InLight, the wave version had no match.
 - Clean-up review of every dashboard screen: removed the avatar and month stats from the side menu (there is no sign-in), the greeting and repeated "Last" line on Home, repeated "Esc cancels", the badges on keys, the slogan banner on Invite and the extra card title on Dictionary. History is plain rows instead of a card per entry. The Clean style no longer looks selected. The selected menu item no longer turns bold, so the text stays still. Save and Add are only blue once there is something to save.
+
+## 2026-12-29 (night)
+- No start sound. Stop and cancel are one soft, short tap; error is two low taps. Previews in Documents/Sondar Plans/sounds.
+- The pill shows only your last 5 words while you talk, and never grows wider than 190 px.
+- The dashboard opens at 960 x 640 instead of 1100 x 720. The Start menu "Sondar" entry opened the old Python app's settings window; it now opens the new app.
+- Styles: Clean card says "Ctrl + Win" instead of "Always on". Prompt style follows the current Opus 5.6 prompting guide (goal and reason first, natural sentences, asks for the agent's plan first when the speaker is unsure). Gen Z uses today's slang and keeps Hinglish as spoken. New Custom style: describe how it should sound, save, and Ctrl + Shift + Win writes that way.
+- Invite a friend page removed; a "Share Sondar" row with Copy link sits at the end of Settings. Dictionary says what it is for.
+- Logo is now "Wave": one blue voice wave, no box. A bolder line is drawn for the 16 to 24 px tray sizes.

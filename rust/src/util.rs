@@ -131,18 +131,18 @@ pub fn memory_mb() -> u64 {
 
 /// Sondar's own short sounds, made in code (no sound files to lose or swap):
 /// start = two notes going up, stop = two notes going down, cancel = one soft low note, error = two low notes.
-fn tone(notes: &[(f32, f32)], vol: f32) -> Vec<u8> {
+fn tone(notes: &[(f32, f32)], vol: f32, decay: f32, bright: f32) -> Vec<u8> {
     const RATE: u32 = 48_000;
-    let len = notes.iter().map(|(_, at)| at + 0.22).fold(0.0f32, f32::max);
+    let len = notes.iter().map(|(_, at)| at + decay * 5.0).fold(0.0f32, f32::max);
     let n = (len * RATE as f32) as usize;
     let mut pcm = vec![0f32; n];
     for &(f, at) in notes {
         let s0 = (at * RATE as f32) as usize;
         for i in 0..n.saturating_sub(s0) {
             let t = i as f32 / RATE as f32;
-            let env = (t / 0.004).min(1.0) * (-t / 0.055).exp(); // quick, firm attack; clean fade
+            let env = (t / 0.003).min(1.0) * (-t / decay).exp(); // quick attack, short fade: a tap, not a chime
             let w = std::f32::consts::TAU * f * t;
-            pcm[s0 + i] += env * (w.sin() + 0.22 * (2.0 * w).sin() + 0.06 * (3.0 * w).sin());
+            pcm[s0 + i] += env * (w.sin() + bright * (2.0 * w).sin());
         }
     }
     let data: Vec<u8> = pcm.iter().flat_map(|v| (((v * vol).clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
@@ -165,15 +165,15 @@ fn tone(notes: &[(f32, f32)], vol: f32) -> Vec<u8> {
 
 static SOUNDS: std::sync::OnceLock<[Vec<u8>; 4]> = std::sync::OnceLock::new();
 
-/// Plays "start", "stop", "cancel" or "error" without waiting for it.
+/// Plays "stop", "cancel" or "error" without waiting for it. Starting is silent: the pill already shows it.
 pub fn sound(name: &str) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     let all = SOUNDS.get_or_init(|| [
-        tone(&[(659.3, 0.0), (987.8, 0.075)], 0.30),  // start: E5 then B5
-        tone(&[(987.8, 0.0), (659.3, 0.075)], 0.30),  // stop: B5 then E5, done
-        tone(&[(440.0, 0.0)], 0.22),                  // cancel
-        tone(&[(311.1, 0.0), (311.1, 0.12)], 0.30),   // error
+        Vec::new(),
+        tone(&[(587.3, 0.0)], 0.20, 0.028, 0.10),               // stop: one soft tap (D5)
+        tone(&[(392.0, 0.0)], 0.16, 0.028, 0.10),               // cancel: the same tap, lower
+        tone(&[(311.1, 0.0), (311.1, 0.11)], 0.22, 0.04, 0.15), // error: two low taps
     ]);
-    let i = match name { "start" => 0, "stop" => 1, "cancel" => 2, _ => 3 };
+    let i = match name { "start" => return, "stop" => 1, "cancel" => 2, _ => 3 };
     unsafe { PlaySoundW(all[i].as_ptr() as *const u16, std::ptr::null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
 }

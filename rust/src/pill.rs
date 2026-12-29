@@ -390,9 +390,7 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
     match state {
         State::Listening { style } => {
             let mut v = vec![It::Bars, It::Gap(9.0)];
-            if !live.trim().is_empty() {
-                v.push(It::Txt { s: live.trim().to_string(), k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: false });
-            } else if offline {
+            if offline {
                 v.push(It::Txt { s: s("Offline. Recording, sends when you stop"), k: 0, color: p.dim, maxw: 300.0, fade: false, shimmer: false });
             } else {
                 v.push(It::Txt { s: s("Listening"), k: 0, color: p.dim, maxw: 300.0, fade: false, shimmer: false });
@@ -407,11 +405,12 @@ fn row_for(state: &State, live: &str, offline: bool, since: Instant, p: &Pal) ->
             (v, 12.0, 14.0)
         }
         State::Writing { style } => {
-            let t = if live.trim().is_empty() { s("Writing") } else { live.trim().to_string() };
+            let _ = live;
+            let t = s("Writing");
             if let Some(st) = style {
-                return (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: true }, It::Gap(10.0), It::Tag(st.clone())], 14.0, 14.0);
+                return (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: false, shimmer: true }, It::Gap(10.0), It::Tag(st.clone())], 14.0, 14.0);
             }
-            (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: true, shimmer: true }], 14.0, 14.0)
+            (vec![It::Txt { s: t, k: 0, color: p.ink, maxw: 190.0, fade: false, shimmer: true }], 14.0, 14.0)
         }
         State::Pasted { words, note, style } => {
             let mut v = vec![It::Txt { s: s("Pasted"), k: 0, color: p.ink, maxw: 200.0, fade: false, shimmer: false }, It::Gap(6.0)];
@@ -487,7 +486,7 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
             It::Bars => (16.0 * sc, (String::new(), false)),
             It::Gap(g) => (g * sc, (String::new(), false)),
             It::Ico(_) => (7.0 * sc, (String::new(), false)),
-            It::Tag(s) => (r.width(s, 2), (String::new(), false)),
+            It::Tag(s) => (r.width(s, 0), (String::new(), false)),
             It::Btn(s, ..) => (r.width(s, 1) + 18.0 * sc, (String::new(), false)),
             It::Txt { s, k, maxw, fade, .. } => {
                 let (fit, cut) = if *fade { tail_fit(r, s, *k, maxw * sc) } else { (s.clone(), false) };
@@ -502,7 +501,25 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     } else {
         ((lp + rp) * sc + widths.iter().sum::<f32>(), 32.0 * sc)
     };
-    let (ww, wh) = ((pw + 2.0 * m).ceil() as i32, (ph + 2.0 * m).ceil() as i32);
+    let caption = match &state {
+        State::Listening { .. } | State::Writing { .. } if !live.trim().is_empty() => Some(live.trim().to_string()),
+        _ => None,
+    };
+    let (cw, cpx, cpy, gap) = (380.0 * sc, 14.0 * sc, 9.0 * sc, 8.0 * sc);
+    let line_h = r.wrapped_height("Ag", 1000.0);
+    let cap_text = caption.map(|c| {
+        // keep whole words from the end until it fits in two lines
+        let words: Vec<&str> = c.split_whitespace().collect();
+        let mut i = 0;
+        while i + 1 < words.len() && r.wrapped_height(&words[i..].join(" "), cw - 2.0 * cpx) > line_h * 2.2 {
+            i += 1;
+        }
+        (words[i..].join(" "), i > 0)
+    });
+    let ch = cap_text.as_ref().map(|(t, _)| r.wrapped_height(t, cw - 2.0 * cpx).max(line_h) + 2.0 * cpy).unwrap_or(0.0);
+    let total_w = if cap_text.is_some() { pw.max(cw) } else { pw };
+    let total_h = if cap_text.is_some() { ph + gap + ch } else { ph };
+    let (ww, wh) = ((total_w + 2.0 * m).ceil() as i32, (total_h + 2.0 * m).ceil() as i32);
 
     // ---- canvas
     let screen = GetDC(std::ptr::null_mut());
@@ -520,8 +537,33 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     GdipCreateBitmapFromScan0(ww, wh, ww * 4, PARGB, bits as *mut u8, &mut img);
     let g = graphics(img);
 
+    // ---- the caption: your words, above the pill
+    if let Some((ct, cut)) = &cap_text {
+        let (cx0, cy0) = (((ww as f32) - cw) / 2.0, m);
+        for i in 0..5 {
+            let f = i as f32;
+            let a = (0.04 * (1.0 - f / 5.0) * 255.0) as u32;
+            rrect(g, cx0 - f * 1.4 * sc, cy0 - f * sc + 3.0 * sc, cw + f * 2.8 * sc, ch + f * 2.0 * sc, 12.0 * sc + f * 1.4 * sc, a << 24, 0, 0.0);
+        }
+        rrect(g, cx0, cy0, cw, ch, 12.0 * sc, p.bg, p.edge, 1.0 * sc);
+        let rect = RectF { x: cx0 + cpx, y: cy0 + cpy, w: cw - 2.0 * cpx, h: ch };
+        let writing = matches!(state, State::Writing { .. });
+        if writing {
+            // the clean-up shine runs over your words
+            let span = cw + 160.0 * sc;
+            let off = cx0 - span + ((t * 0.9).fract() * 2.0 * span);
+            let dimc = with_alpha(p.ink, 0.5);
+            let b = gradient(off, off + span, &[(0.0, dimc), (0.4, dimc), (0.5, p.ink), (0.6, dimc), (1.0, dimc)]);
+            text_with(g, ct, r.reg, r.wrap, rect, b);
+            GdipDeleteBrush(b);
+        } else {
+            let _ = cut;
+            text(g, ct, r.reg, r.wrap, rect, p.ink);
+        }
+    }
+
     // ---- shadow, glass, edge
-    let (x0, y0) = (m, m);
+    let (x0, y0) = (((ww as f32) - pw) / 2.0, (wh as f32) - m - ph);
     for i in 0..6 {
         let f = i as f32;
         let a = (0.045 * (1.0 - f / 6.0) * 255.0) as u32;
@@ -565,7 +607,7 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
                 It::Gap(_) => {}
                 It::Ico(k) => draw_icon(g, r, *k, x, cy - 3.5 * sc, sc),
                 It::Tag(s) => {
-                    text(g, s, r.small, r.one, RectF { x, y: y0, w: w + 2.0, h: ph }, p.dim);
+                    text(g, s, r.reg, r.one, RectF { x, y: y0, w: w + 4.0, h: ph }, p.bars);
                 }
                 It::Btn(s, primary, a) => {
                     button(g, r, ui, s, *primary, a.clone(), x, cy - 12.0 * sc, sc, p);
@@ -697,6 +739,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         if ui.vis <= 0.0 {
                             place(ui);
                             ui.pal = palette();
+                            ui.last = None;
+                            paint(hwnd, ui); // the new state, still see-through, before the window shows
                         }
                         ui.target = 1.0;
                         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);

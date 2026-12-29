@@ -42,6 +42,19 @@ struct Session {
 
 /// `sondar-native --test clip.wav`: the clip goes through the same Deepgram and Hinglish steps as the mic,
 /// and the result is written to ~/.sondar/native-test-out.txt. For regression tests without speaking.
+/// `--test <wav> --style`: the whole recording sent at once, then written in the style in use, as the app does.
+fn test_style(path: &str) {
+    let out = util::home().join("native-test-out.txt");
+    let Ok(b) = std::fs::read(path) else { let _ = std::fs::write(&out, "ERROR cannot read clip"); return };
+    let lang = lang();
+    let key = util::key("deepgram");
+    let heard = deepgram::transcribe_file(&key, lang, b.get(44..).unwrap_or(&[])).unwrap_or_default();
+    let mode = styles::current();
+    let t = Instant::now();
+    let text = polish::rewrite(heard.trim(), lang, &mode);
+    let _ = std::fs::write(&out, format!("STYLE {} | {} ms\n\n{}\n\n----- what Deepgram heard -----\n{}", styles::label(&mode), t.elapsed().as_millis(), text, heard.trim()));
+}
+
 fn test_clip(path: &str) {
     let out = util::home().join("native-test-out.txt");
     let write = |s: &str| {
@@ -90,6 +103,9 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(i) = args.iter().position(|a| a == "--test") {
         if let Some(p) = args.get(i + 1) {
+            if args.iter().any(|a| a == "--style") {
+                return test_style(p);
+            }
             return test_clip(p);
         }
     }
@@ -130,7 +146,14 @@ fn main() {
                     }
                 }
             },
-            (Event::Toggle(_), Some(s)) => finish(s),
+            // Shift held when starting or when finishing: written in your style
+            (Event::Toggle(styled), Some(mut s)) => {
+                if styled && !s.styled {
+                    s.styled = true;
+                    log("style asked for at the finish");
+                }
+                finish(s)
+            }
             (Event::Cancel, Some(s)) => {
                 util::sound("cancel");
                 s.cancel.store(true, Ordering::SeqCst);

@@ -106,6 +106,23 @@ slint::slint! {
         Rectangle { y: 0; height: parent.height - 3px; border-radius: 7px; background: #FBF8F2; }
         txt := Text { y: 4px; text: t; font-size: 17px; font-weight: 600; color: #0E1A3A; }
     }
+    component Switch inherits Rectangle {
+        in property <string> label;
+        in property <string> what;
+        in property <bool> on;
+        callback flipped(bool);
+        height: max(44px, sl.preferred-height + 12px);
+        sw := TouchArea { clicked => { root.flipped(!root.on); } }
+        sl := VerticalLayout { x: 0; width: parent.width - 60px; alignment: center; spacing: 2px;
+            Text { text: root.label; font-size: 14px; font-weight: 700; color: T.ink; }
+            Text { text: root.what; font-size: 12px; color: T.sub; wrap: word-wrap; }
+        }
+        Rectangle { x: parent.width - 44px; width: 40px; height: 22px; border-radius: 11px;
+            background: root.on ? T.blue : T.chiphover; animate background { duration: 120ms; }
+            Rectangle { x: root.on ? 20px : 2px; y: 2px; width: 18px; height: 18px; border-radius: 9px; background: #ffffff;
+                animate x { duration: 120ms; } }
+        }
+    }
     component HKey inherits Rectangle {
         in property <string> t;
         width: hk.preferred-width + 14px; height: 22px; border-radius: 6px;
@@ -248,6 +265,11 @@ slint::slint! {
         callback pick-style(string);
         in property <int> glass;
         callback set-glass(int);
+        in property <bool> cleanup-on;
+        in property <bool> rest-on;
+        in property <string> groq-left;
+        callback set-flag(string, bool);
+        callback open-url(string);
         in property <[string]> words;
         in-out property <string> draft;
         in property <bool> copied;
@@ -331,7 +353,7 @@ slint::slint! {
                                                 Rectangle { x: 12px; width: 7px; height: 7px; border-radius: 3.5px; background: #45D483; }
                                                 rt := Text { x: 25px; text: "Running · " + root.ram; font-size: 11.5px; font-weight: 600; color: #ffffffd8; } } }
                                     }
-                                    Text { text: "Press them again and Sondar pastes it, cleaned up, wherever your cursor is."; font-size: 13px; color: #ffffffcc; wrap: word-wrap; }
+                                    Text { text: "Press them again and Sondar pastes it, cleaned up, wherever your cursor is. You can also click the small bar at the bottom of your screen."; font-size: 13px; color: #ffffffcc; wrap: word-wrap; }
                                     Rectangle { height: 8px; }
                                     HorizontalLayout { spacing: 22px; alignment: start; height: 22px;
                                         HorizontalLayout { spacing: 4px; HKey { t: "Ctrl"; } HKey { t: "Win"; }
@@ -419,6 +441,30 @@ slint::slint! {
                                 save => { root.save-key("groq"); } get => { root.get-key("groq"); } }
                         }
                         Card {
+                            title: "Usage";
+                            HorizontalLayout { spacing: 10px; height: 24px;
+                                Text { text: "This week"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
+                                Text { text: root.week-words + " words, " + root.saved + " of typing saved"; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; }
+                            }
+                            HorizontalLayout { spacing: 10px; height: 24px;
+                                Text { text: "Groq today"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
+                                Text { text: root.groq-left; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                            }
+                            HorizontalLayout { spacing: 10px; height: 28px;
+                                Text { text: "Deepgram credit"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
+                                Text { text: "Shown in your Deepgram account"; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center; Btn { label: "Open"; clicked => { root.open-url("https://console.deepgram.com/"); } } }
+                            }
+                        }
+                        Card {
+                            title: "How Sondar behaves";
+                            Switch { label: "Clean up what I say"; what: "Ctrl + Win removes fillers and fixes mistakes. Off: your words go out exactly as heard. Styles always clean up.";
+                                on: root.cleanup-on; flipped(v) => { root.set-flag("cleanup", v); } }
+                            Rectangle { height: 1px; background: T.edge; }
+                            Switch { label: "Small bar at the bottom of the screen"; what: "Click it to start talking. It hides during full-screen videos, games and presentations.";
+                                on: root.rest-on; flipped(v) => { root.set-flag("rest_bar", v); } }
+                        }
+                        Card {
                             title: "Look";
                             Text { text: "How much of what is behind Sondar shows through"; color: T.sub; font-size: 12.5px; }
                             HorizontalLayout { spacing: 8px; alignment: start;
@@ -453,7 +499,20 @@ slint::slint! {
                         stv := VerticalLayout { width: stf.width;
                         padding: 14px; spacing: 12px; alignment: start;
                         Text { text: "Styles"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Ctrl + Win cleans up what you say, in the language you spoke. Ctrl + Shift + Win also writes it in the style you pick."; color: T.sub; }
+                        Rectangle { border-radius: 12px; background: T.card; border-width: 1px; border-color: T.edge;
+                            VerticalLayout { padding: 14px; spacing: 10px;
+                                Text { text: "How to use a style"; font-size: 15px; font-weight: 700; color: T.ink; }
+                                HorizontalLayout { spacing: 6px; height: 26px;
+                                    KeyS { t: "Ctrl"; } KeyS { t: "Win"; }
+                                    Text { text: "  Start talking. Press them again to paste it, cleaned up, in the language you spoke."; font-size: 13px; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                }
+                                HorizontalLayout { spacing: 6px; height: 26px;
+                                    KeyS { t: "Ctrl"; } KeyS { t: "Shift"; } KeyS { t: "Win"; }
+                                    Text { text: "  Finish with these instead, and it is written in the style you pick below."; font-size: 13px; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+                                }
+                                Text { text: "You can also start with Ctrl + Shift + Win. Esc cancels."; font-size: 12px; color: T.sub; }
+                            }
+                        }
                         Rectangle { border-radius: 12px; background: T.card; border-width: 1px; border-color: T.edge; clip: true;
                             VerticalLayout {
                                 StyleRow { name: "Formal"; on: root.mode == "formal"; clicked => { root.pick-style("formal"); }
@@ -828,6 +887,19 @@ fn num(n: usize) -> String {
 }
 
 /// Fills the dashboard from the history file and settings: everything shown is real.
+/// Today's free Groq uses, from the last answer Groq gave (no extra request).
+fn groq_left() -> String {
+    let u = crate::util::load_json("groq-usage.json");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let at = u["at"].as_u64().unwrap_or(0);
+    let (left, limit) = (u["left"].as_i64().unwrap_or(-1), u["limit"].as_i64().unwrap_or(-1));
+    if at == 0 || now.saturating_sub(at) > 86_400 || left < 0 || limit <= 0 {
+        return "Not used yet today".into();
+    }
+    let main = u["model"].as_str().unwrap_or("").contains("120b");
+    format!("{left} of {limit} free clean-ups left{}", if main { "" } else { " on the backup model" })
+}
+
 /// The styles on both pages: the one in use, its line, and the user's own.
 fn show_styles(app: &App) {
     let mode = crate::styles::current();
@@ -870,6 +942,9 @@ fn fill(app: &App) {
     app.set_history(items(all.iter().map(|e| (when(e), e.text.clone())).collect()));
     let s = crate::util::load_json("settings.json");
     show_styles(app);
+    app.set_cleanup_on(s["cleanup"].as_bool().unwrap_or(true));
+    app.set_rest_on(s["rest_bar"].as_bool().unwrap_or(true));
+    app.set_groq_left(groq_left().into());
     let args: Vec<String> = std::env::args().collect();
     let bg = args.iter().position(|x| x == "--bg").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok());
     let mb = bg.map(crate::util::process_mb).unwrap_or(0);
@@ -932,6 +1007,22 @@ pub fn run(measure: bool) {
         });
         app.set_glass(glass_level());
         let weak = app.as_weak();
+        let weak2 = app.as_weak();
+        app.on_set_flag(move |name, on| {
+            crate::util::save_setting(name.as_str(), serde_json::json!(on));
+            if let Some(a) = weak2.upgrade() {
+                match name.as_str() {
+                    "cleanup" => a.set_cleanup_on(on),
+                    "rest_bar" => a.set_rest_on(on),
+                    _ => {}
+                }
+            }
+        });
+        app.on_open_url(move |u| {
+            let url = crate::tray::wide(u.as_str());
+            let op = crate::tray::wide("open");
+            unsafe { windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), 1); }
+        });
         app.on_set_glass(move |g| {
             crate::util::save_setting("glass", serde_json::json!(g));
             if let Some(a) = weak.upgrade() {

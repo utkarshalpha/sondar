@@ -124,3 +124,16 @@ exe              about 7.3 MB
 - The Groq key is described as needed, not optional.
 - Settings that start with a BOM (saved from Notepad) are read correctly.
 - Found: Groq's free plan allows 100 requests a day on the main model; after that Sondar uses the smaller one.
+
+## 2026-12-29 (afternoon)
+- The pill has a small resting bar at the bottom of the screen. Point at it for "Click or Ctrl Win to talk", click it to start or finish. It shows the hint for 3 s when Sondar starts and steps aside for full-screen apps. It can be turned off in Settings.
+- No X on the pill any more: anything that closes by itself shows a blue line running round its border. Clicking the pill closes it sooner; pointing at it pauses the countdown.
+- Clear small icons: check, clipboard, mic, no mic, key, no internet, cloud.
+- Internet drops while you speak: the pill turns amber ("Connection lost, still recording") with one low tap. Recording never stops.
+- Saved recordings go out by themselves when the internet is back, as "Recording sent" with the text on the clipboard and in History. A recording cut off by a crash is sent on the next start ("Sent from last time").
+- If Deepgram refuses the key or is down, Groq's speech model (Whisper) takes the recording with the Groq key.
+- The "Pasted" line says why when something was off: Groq key not working, daily limit reached, clean-up didn't respond, backup speech.
+- Ctrl + Shift + Win at the finish also writes in your style.
+- Styles page opens with "How to use a style" and the keys. Home mentions the bar.
+- Settings: Usage (words this week, Groq clean-ups left today, link to Deepgram credit) and "How Sondar behaves" (clean-up on or off, resting bar on or off).
+- Not built: "only my voice". Deepgram's speaker guess is not reliable enough on one person, so it could drop your own words.

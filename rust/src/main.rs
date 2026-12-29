@@ -315,18 +315,24 @@ fn pill_demo() {
     use pill::{Act, Icon, State};
     pill::start();
     thread::sleep(std::time::Duration::from_millis(400));
-    let words = "so kal ki meeting mein thoda late ho jaunga please text bhej dena before 5 baje aur Rahul ko bhi bata dena";
+    let words = "so kal ki meeting mein thoda late ho jaunga please text bhej dena before 5 baje aur Rahul ko bhi bata dena and also send the deck to the whole team by tonight";
+    // like real speech: one word at a time, and the newest word is first a wrong guess, then corrected
     let talk = |n: usize| {
+        let w: Vec<&str> = words.split(' ').collect();
         for i in 0..n {
-            let w: Vec<&str> = words.split(' ').collect();
-            pill::live(&w[..(i * 2 + 2).min(w.len())].join(" "));
+            let k = (i / 2 + 1).min(w.len());
+            let mut shown = w[..k].join(" ");
+            if i % 2 == 0 && k < w.len() {
+                shown.push_str(" uh");
+            }
+            pill::live(&shown);
             audio::LEVEL.store([3000, 9000, 6000, 12000, 4000, 8000][i % 6], Ordering::Relaxed);
-            thread::sleep(std::time::Duration::from_millis(100));
+            thread::sleep(std::time::Duration::from_millis(120));
         }
     };
     let wait = || thread::sleep(std::time::Duration::from_millis(2000));
     pill::show(State::Listening { style: None });
-    talk(20);
+    talk(60);
     pill::show(State::Listening { style: Some("Formal".into()) });
     pill::live("please share the deck before friday");
     talk(0);

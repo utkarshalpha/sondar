@@ -138,3 +138,5 @@ exe              about 7.3 MB
 - The pill shows the moment Ctrl + Win is pressed (before the mic opens), comes in over ~50 ms and leaves over ~80 ms; "Pasted" leaves after 1.1 s.
 - Settings has an About card (version, MIT licence, Made by with a GitHub link, Report it, Copy link). The sidebar keeps only Star on GitHub and the version.
 - Your words now show in a fixed-width caption above the pill (last two lines, never shifts sideways); the pill keeps the wave, "Listening" and the style word in Sondar blue on the right. Fixes the flicker (the old in-pill text was trimmed and re-centred on every word). The first frame no longer shows the previous pill.
+- Flicker fixed at the root: the fade step treated "fully shown" as not done and blinked 1.0 -> 0.8 -> 1.0 every other frame. Now it holds still (measured: same darkness on 130 of 130 frames).
+- Live words: the whole sentence is sent (it used to be the last 5 words, which shifted on every word). The caption is a small subtitle (small type, 290 px), scrolls a whole line at a time and never shrinks back while you talk.

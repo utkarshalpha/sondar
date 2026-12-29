@@ -226,10 +226,13 @@ impl Res {
         out.w
     }
     unsafe fn wrapped_height(&self, s: &str, width: f32) -> f32 {
+        self.wrapped_height_in(s, width, self.reg)
+    }
+    unsafe fn wrapped_height_in(&self, s: &str, width: f32, font: P) -> f32 {
         let w: Vec<u16> = s.encode_utf16().collect();
         let mut out = RectF::default();
         let r = RectF { x: 0.0, y: 0.0, w: width, h: 10000.0 };
-        GdipMeasureString(self.m_g, w.as_ptr(), w.len() as i32, self.reg, &r, self.wrap, &mut out, std::ptr::null_mut(), std::ptr::null_mut());
+        GdipMeasureString(self.m_g, w.as_ptr(), w.len() as i32, font, &r, self.wrap, &mut out, std::ptr::null_mut(), std::ptr::null_mut());
         out.h
     }
 }
@@ -327,6 +330,10 @@ struct Ui {
     pal: Pal,
     /// what was on show, so it fades out whole instead of shrinking to a sliver
     last: Option<(State, String, bool, Instant)>,
+    /// words of the caption already scrolled away; only grows while you talk
+    cap_skip: usize,
+    /// the caption's tallest height this time; it never shrinks back while you talk
+    cap_h: f32,
 }
 
 thread_local! {
@@ -505,18 +512,33 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
         State::Listening { .. } | State::Writing { .. } if !live.trim().is_empty() => Some(live.trim().to_string()),
         _ => None,
     };
-    let (cw, cpx, cpy, gap) = (380.0 * sc, 14.0 * sc, 9.0 * sc, 8.0 * sc);
-    let line_h = r.wrapped_height("Ag", 1000.0);
+    // a small subtitle: small type, narrow, tight
+    let (cw, cpx, cpy, gap) = (290.0 * sc, 11.0 * sc, 5.0 * sc, 6.0 * sc);
+    let line_h = r.wrapped_height_in("Ag", 1000.0, r.small);
+    if caption.is_none() {
+        ui.cap_skip = 0;
+        ui.cap_h = 0.0;
+    }
+    let inner = cw - 2.0 * cpx;
     let cap_text = caption.map(|c| {
-        // keep whole words from the end until it fits in two lines
+        // like subtitles: when a third line would start, the whole top line goes at once, and never comes back
         let words: Vec<&str> = c.split_whitespace().collect();
-        let mut i = 0;
-        while i + 1 < words.len() && r.wrapped_height(&words[i..].join(" "), cw - 2.0 * cpx) > line_h * 2.2 {
-            i += 1;
+        let mut i = ui.cap_skip.min(words.len().saturating_sub(1));
+        while i + 1 < words.len() && r.wrapped_height_in(&words[i..].join(" "), inner, r.small) > line_h * 2.2 {
+            let mut k = 1;
+            while i + k < words.len() && r.wrapped_height_in(&words[i..i + k + 1].join(" "), inner, r.small) <= line_h * 1.2 {
+                k += 1;
+            }
+            i += k;
         }
+        ui.cap_skip = i;
         (words[i..].join(" "), i > 0)
     });
-    let ch = cap_text.as_ref().map(|(t, _)| r.wrapped_height(t, cw - 2.0 * cpx).max(line_h) + 2.0 * cpy).unwrap_or(0.0);
+    let mut ch = cap_text.as_ref().map(|(t, _)| r.wrapped_height_in(t, cw - 2.0 * cpx, r.small).max(line_h) + 2.0 * cpy).unwrap_or(0.0);
+    if cap_text.is_some() {
+        ch = ch.max(ui.cap_h);
+        ui.cap_h = ch;
+    }
     let total_w = if cap_text.is_some() { pw.max(cw) } else { pw };
     let total_h = if cap_text.is_some() { ph + gap + ch } else { ph };
     let (ww, wh) = ((total_w + 2.0 * m).ceil() as i32, (total_h + 2.0 * m).ceil() as i32);
@@ -540,12 +562,12 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     // ---- the caption: your words, above the pill
     if let Some((ct, cut)) = &cap_text {
         let (cx0, cy0) = (((ww as f32) - cw) / 2.0, m);
-        for i in 0..5 {
+        for i in 0..3 {
             let f = i as f32;
-            let a = (0.04 * (1.0 - f / 5.0) * 255.0) as u32;
-            rrect(g, cx0 - f * 1.4 * sc, cy0 - f * sc + 3.0 * sc, cw + f * 2.8 * sc, ch + f * 2.0 * sc, 12.0 * sc + f * 1.4 * sc, a << 24, 0, 0.0);
+            let a = (0.035 * (1.0 - f / 3.0) * 255.0) as u32;
+            rrect(g, cx0 - f * sc, cy0 - f * 0.8 * sc + 2.0 * sc, cw + f * 2.0 * sc, ch + f * 1.6 * sc, 9.0 * sc + f * sc, a << 24, 0, 0.0);
         }
-        rrect(g, cx0, cy0, cw, ch, 12.0 * sc, p.bg, p.edge, 1.0 * sc);
+        rrect(g, cx0, cy0, cw, ch, 9.0 * sc, p.bg, p.edge, 1.0 * sc);
         let rect = RectF { x: cx0 + cpx, y: cy0 + cpy, w: cw - 2.0 * cpx, h: ch };
         let writing = matches!(state, State::Writing { .. });
         if writing {
@@ -554,11 +576,11 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
             let off = cx0 - span + ((t * 0.9).fract() * 2.0 * span);
             let dimc = with_alpha(p.ink, 0.5);
             let b = gradient(off, off + span, &[(0.0, dimc), (0.4, dimc), (0.5, p.ink), (0.6, dimc), (1.0, dimc)]);
-            text_with(g, ct, r.reg, r.wrap, rect, b);
+            text_with(g, ct, r.small, r.wrap, rect, b);
             GdipDeleteBrush(b);
         } else {
             let _ = cut;
-            text(g, ct, r.reg, r.wrap, rect, p.ink);
+            text(g, ct, r.small, r.wrap, rect, with_alpha(p.ink, 0.88));
         }
     }
 
@@ -757,7 +779,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             UI.with(|u| {
                 if let Some(ui) = u.borrow_mut().as_mut() {
                     // snappy: in over ~50 ms, out over ~80 ms
-                    ui.vis = if ui.target > ui.vis { (ui.vis + 0.34).min(1.0) } else { (ui.vis - 0.2).max(0.0) };
+                    // only move when not there yet: at rest it must stay exactly put (it used to blink 1.0 -> 0.8 -> 1.0)
+                    if ui.target > ui.vis {
+                        ui.vis = (ui.vis + 0.34).min(1.0);
+                    } else if ui.target < ui.vis {
+                        ui.vis = (ui.vis - 0.2).max(0.0);
+                    }
                     // mic level, smoothed: up fast, down slow
                     let raw = (crate::audio::LEVEL.load(Ordering::Relaxed) as f32 / 9000.0).min(1.0).sqrt();
                     ui.level = if raw > ui.level { ui.level * 0.4 + raw * 0.6 } else { ui.level * 0.85 + raw * 0.15 };
@@ -863,7 +890,7 @@ pub fn start() {
             inst,
             std::ptr::null(),
         );
-        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last: None };
+        let mut ui = Ui { vis: 0.0, target: 0.0, anchor: (0, 0, 1.0), buttons: Vec::new(), level: 0.0, res: None, logo: logo_image(), t0: Instant::now(), serial: 0, pal: palette(), last: None, cap_skip: 0, cap_h: 0.0 };
         place(&mut ui);
         UI.with(|u| *u.borrow_mut() = Some(ui));
         HWND_PILL.store(hwnd as isize, Ordering::SeqCst);

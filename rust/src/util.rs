@@ -52,19 +52,41 @@ pub fn words() -> Vec<String> {
     load_json("settings.json")["words"].as_array().map(|a| a.iter().filter_map(|w| w.as_str()).map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default()
 }
 
-/// Writes one setting into settings.json, keeping the rest. A file that cannot be read is never written over.
-pub fn save_setting(key: &str, v: serde_json::Value) -> bool {
-    let path = home().join("settings.json");
-    let mut s = match read("settings.json") {
-        Ok(s) if s.is_object() => s,
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::InvalidData => return false,
+/// Changes a JSON file of Sondar's, keeping the rest of it. One that cannot be read right now is never written over;
+/// a damaged one is put aside and a fresh one started.
+pub fn change_json(name: &str, change: impl FnOnce(&mut serde_json::Value)) -> bool {
+    let path = home().join(name);
+    let mut v = match read(name) {
+        Ok(v) if v.is_object() => v,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::InvalidData => {
+            log(&format!("{name} is busy ({e}): not changed"));
+            return false;
+        }
         _ => {
-            let _ = std::fs::rename(&path, home().join("settings.unreadable.json")); // damaged: put aside, start fresh
+            let _ = std::fs::rename(&path, path.with_extension("unreadable.json"));
             serde_json::json!({})
         }
     };
-    s[key] = v;
-    serde_json::to_string_pretty(&s).is_ok_and(|t| write_safely(&path, t.as_bytes()))
+    change(&mut v);
+    serde_json::to_string_pretty(&v).is_ok_and(|t| write_safely(&path, t.as_bytes()))
+}
+
+/// Writes one setting into settings.json.
+pub fn save_setting(key: &str, v: serde_json::Value) -> bool {
+    change_json("settings.json", |s| s[key] = v)
+}
+
+/// Seconds since the keyboard or the mouse was last used.
+pub fn idle_secs() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::GetTickCount;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut li = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe {
+        match GetLastInputInfo(&mut li) {
+            0 => 0,
+            _ => GetTickCount().wrapping_sub(li.dwTime) as u64 / 1000,
+        }
+    }
 }
 
 // ---- Keys: locked with Windows DPAPI, so only this Windows account on this PC can read them.
@@ -120,12 +142,7 @@ pub fn key(name: &str) -> String {
 /// Locks and saves one key, keeping the others. Returns false if it could not be saved safely.
 pub fn set_key(name: &str, k: &str) -> bool {
     let Some(locked) = dpapi(k.as_bytes(), true) else { return false };
-    let mut v = load_json("keys.json");
-    if !v.is_object() {
-        v = serde_json::json!({});
-    }
-    v[name] = serde_json::json!(format!("dpapi:{}", hex(&locked)));
-    serde_json::to_string_pretty(&v).is_ok_and(|t| write_safely(&home().join("keys.json"), t.as_bytes()))
+    change_json("keys.json", |v| v[name] = serde_json::json!(format!("dpapi:{}", hex(&locked))))
 }
 
 /// A key must look like one: 20 to 200 letters, digits, '_', '-' or '.'. Stops pasted junk or hidden line breaks.
@@ -240,6 +257,9 @@ static SOUNDS: std::sync::OnceLock<[Vec<u8>; 4]> = std::sync::OnceLock::new();
 /// Plays "stop", "cancel" or "error" without waiting for it. Starting is silent: the pill already shows it.
 pub fn sound(name: &str) {
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    if std::env::var_os("SONDAR_HOME").is_some() {
+        return; // a test: nobody asked for a noise
+    }
     let all = SOUNDS.get_or_init(|| [
         Vec::new(),
         tone(&[(587.3, 0.0)], 0.20, 0.028, 0.10),               // stop: one soft tap (D5)

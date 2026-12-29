@@ -162,3 +162,11 @@ exe              about 7.3 MB
 - Setup: the release file installs itself only when it is called "Setup"; a build of your own just runs.
 - The program carries its own C runtime, so it starts on a PC without Visual C++ installed.
 - settings.json and keys.json are written so that they are always whole; a damaged settings file is put aside, not overwritten. The log could crash the app when it was cut inside a Hindi letter: fixed.
+- Pill has no shadow any more: on a light window it was a grey strip under the pill, and its see-through pixels caught clicks meant for the app below. A thin light edge keeps the pill visible on dark windows.
+- "Never lose a word" rebuilt. Your voice is written to disk while you speak, and the link to Deepgram only reads from that file, so a late start, a dropped connection and a crash are all the same case: go on from the last word that is sure. Words count as complete only when Deepgram has confirmed every second of the recording; otherwise the whole recording is sent again.
+- A recording that cannot go out now (no internet, refused key, used-up credit) is kept and goes out by itself, also after Sondar or the PC was closed in the middle of it. It waits in the pill with a Copy button and never takes over the clipboard.
+- One recording can follow the next at once: each is written in order on its own thread, and a late word never shows up in the next pill.
+- Pasting: your words stay out of the Windows clipboard history and are not sent to your other devices; a window running as administrator is recognised and says so; after a long wait nothing is pasted into another window than the one you finished in.
+- Clean-up that drops or adds a lot is not used: then the words are pasted as spoken, and the pill says why.
+- Deepgram is told with every request not to keep the audio for training (mip_opt_out).
+- Tested with 13 cases at once: normal, in a style, silence of 35 s, two voices, link cut, internet back late, no internet, wrong Deepgram key, wrong Groq key, no key, no microphone, microphone pulled out, closed in the middle. Nothing was lost in any of them.

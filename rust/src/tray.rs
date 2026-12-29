@@ -82,8 +82,7 @@ unsafe fn menu(hwnd: HWND) {
         1 => open_dashboard(),
         2 => {
             remove(hwnd);
-            crate::util::log("quit from the tray");
-            std::process::exit(0);
+            crate::hook::send(crate::Event::Quit); // what is being written right now is finished first
         }
         _ => {}
     }

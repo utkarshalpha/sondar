@@ -1,6 +1,6 @@
 //! The pill: a small black bar above the taskbar that says what Sondar is doing. Never takes focus.
 //! Shapes come from a little maths and letters from plain Windows calls, so no drawing library is loaded.
-//! A per-pixel-alpha layered window on its own thread; other threads call `show`, `live` and `offline`.
+//! A per-pixel-alpha layered window on its own thread; other threads call `show`, `live`, `trouble` and `report`.
 //!
 //! One set of rules for every state: 32 high, the same room left and right of what you see, one text size,
 //! whole pixels only. A message that stays longer than a blink has an X with a ring that empties.
@@ -77,16 +77,45 @@ impl Msg {
         self.secs >= 2.0
     }
     pub fn show(self) {
+        self.note();
         show(State::Say(self));
+    }
+    /// For the log: which message, never your words or what you called a style.
+    fn note(&self) {
+        crate::util::log(&format!("pill: {}", self.text.split(", not in ").next().unwrap_or("")));
+    }
+    /// For tests: everything it says.
+    pub fn line(&self) -> String {
+        let style = self.style.as_deref().map(|s| format!(" <{s}>")).unwrap_or_default();
+        let button = self.button.as_ref().map(|(b, _)| format!(" [{b}]")).unwrap_or_default();
+        format!("{} | {}{style}{button}", self.text, self.more)
     }
 }
 
 struct Shared {
     state: State,
     live: String,
-    offline: bool,
+    /// the link is down: why, in a few words
+    trouble: Option<&'static str>,
+    /// counts the recordings: a late word of the last one must never show up in the next
+    turn: u64,
+    /// messages that wait until you have finished speaking
+    next: Vec<Msg>,
     since: Instant,
     serial: u64,
+}
+
+impl Shared {
+    /// Hidden means: the next message that waits, if there is one.
+    fn set(&mut self, s: State) {
+        self.state = match s {
+            State::Hidden if !self.next.is_empty() => State::Say(self.next.remove(0)),
+            s => s,
+        };
+        self.since = Instant::now();
+        self.serial += 1;
+        MESSAGE.store(matches!(&self.state, State::Say(m) if m.closable()), Ordering::SeqCst);
+    }
 }
 
 static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
@@ -99,37 +128,76 @@ const WM_PILL: u32 = WM_APP + 10;
 
 fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let s = g.get_or_insert_with(|| Shared { state: State::Hidden, live: String::new(), offline: false, since: Instant::now(), serial: 0 });
+    let s = g.get_or_insert_with(|| Shared { state: State::Hidden, live: String::new(), trouble: None, turn: 0, next: Vec::new(), since: Instant::now(), serial: 0 });
     f(s)
 }
 
-pub fn show(s: State) {
-    MESSAGE.store(matches!(&s, State::Say(m) if m.closable()), Ordering::SeqCst);
-    with(|sh| {
-        if matches!(s, State::Listening { .. }) {
+/// Shows a state. Returns the number of the recording it belongs to: `live` and `trouble` want it back.
+pub fn show(s: State) -> u64 {
+    let new = matches!(s, State::Listening { .. });
+    if new {
+        // read once per recording: Settings runs as its own window and writes the file
+        WORDS.store(crate::util::load_json("settings.json")["pill_words"].as_bool().unwrap_or(true), Ordering::Relaxed);
+    }
+    let turn = with(|sh| {
+        if new {
             sh.live.clear();
-            sh.offline = false;
-            // read once per dictation: Settings runs as its own window and writes the file
-            WORDS.store(crate::util::load_json("settings.json")["pill_words"].as_bool().unwrap_or(true), Ordering::Relaxed);
+            sh.trouble = None;
+            sh.turn += 1;
         }
-        sh.state = s;
-        sh.since = Instant::now();
-        sh.serial += 1;
+        sh.set(s);
+        sh.turn
     });
     let h = HWND_PILL.load(Ordering::SeqCst);
     if h != 0 {
         unsafe { PostMessageW(h as HWND, WM_PILL, 0, 0) };
     }
+    turn
 }
 
 /// The words heard so far (the pill redraws them on its next frame).
-pub fn live(t: &str) {
-    with(|sh| sh.live = t.to_string());
+pub fn live(turn: u64, t: &str) {
+    with(|sh| if sh.turn == turn { sh.live = t.to_string() });
 }
 
-/// The live link is down (or back): the pill says so, recording goes on either way.
-pub fn offline(yes: bool) {
-    with(|sh| sh.offline = yes);
+/// The live link is down (why, in a few words) or back: the pill says so, recording goes on either way.
+pub fn trouble(turn: u64, why: Option<&'static str>) {
+    with(|sh| if sh.turn == turn { sh.trouble = why });
+}
+
+/// What became of something you said. While you are speaking again, or the next one is still being written, a plain
+/// "Pasted" would only be in the way; anything you may want to act on waits until there is room.
+pub fn report(m: Msg) {
+    let busy = crate::writer::pending() > 0 || with(|sh| matches!(sh.state, State::Listening { .. }));
+    if !busy {
+        m.show();
+    } else if m.closable() {
+        m.note();
+        with(|sh| {
+            sh.next.retain(|x| x.text != m.text); // the same thing twice helps nobody
+            sh.next.push(m);
+        });
+    }
+}
+
+/// A dictation came to nothing (a tap by mistake): the pill closes, unless it already shows something else.
+pub fn nothing_more() {
+    if crate::writer::pending() == 0 && with(|sh| matches!(sh.state, State::Writing { .. })) {
+        show(State::Hidden);
+    }
+}
+
+/// For tests: what the pill says now, and what waits behind it.
+pub fn said() -> String {
+    with(|sh| {
+        let now = match &sh.state {
+            State::Hidden => "hidden".to_string(),
+            State::Listening { .. } => "listening".into(),
+            State::Writing { .. } => "writing".into(),
+            State::Say(m) => m.line(),
+        };
+        std::iter::once(now).chain(sh.next.iter().map(Msg::line)).collect::<Vec<_>>().join("\nthen: ")
+    })
 }
 
 /// Is a message with an X showing? Then Esc closes it.
@@ -385,7 +453,7 @@ enum It {
 }
 
 /// The pill's content for a state, from left to right.
-fn row(state: &State, live: &str, offline: bool, age: f32) -> Vec<It> {
+fn row(state: &State, live: &str, trouble: Option<&str>, age: f32) -> Vec<It> {
     let words = if WORDS.load(Ordering::Relaxed) { live.trim() } else { "" };
     let text = |s: &str, color: u32| It::Text { s: s.into(), color, shine: false };
     let mut v = Vec::new();
@@ -398,8 +466,8 @@ fn row(state: &State, live: &str, offline: bool, age: f32) -> Vec<It> {
         State::Hidden => {}
         State::Listening { style } => {
             v.push(It::Bars { on: true });
-            if offline {
-                v.extend([It::Gap(9.0), text("Offline, still recording", DIM)]);
+            if let Some(why) = trouble {
+                v.extend([It::Gap(9.0), text(why, DIM)]);
             } else if !words.is_empty() {
                 v.extend([It::Gap(9.0), It::Words { s: words.into(), shine: false }]);
             }
@@ -442,10 +510,10 @@ struct Drawn {
 
 /// Draws a state. `age`: seconds it has been up. `t`: a running clock for everything that moves. `mouse`: where it is.
 #[allow(clippy::too_many_arguments)]
-fn draw(state: &State, live: &str, offline: bool, age: f32, level: f32, t: f32, mouse: (f32, f32), f: &Fonts) -> Option<Drawn> {
+fn draw(state: &State, live: &str, trouble: Option<&str>, age: f32, level: f32, t: f32, mouse: (f32, f32), f: &Fonts) -> Option<Drawn> {
     let sc = f.scale;
     let px = |v: f32| (v * sc).round(); // whole pixels, so every gap is exact and every edge sharp
-    let mut items = row(state, live, offline, age);
+    let mut items = row(state, live, trouble, age);
     for it in &mut items {
         if let It::Text { s, color, .. } = it {
             *s = f.fit(s, px(if *color == BLUE { 120.0 } else { 300.0 })); // a style can have a long name
@@ -558,7 +626,7 @@ struct Ui {
     tick: Instant,
     serial: u64,
     /// what was on show, so it fades out whole instead of shrinking to a sliver
-    last: Option<(State, String, bool, Instant)>,
+    last: Option<(State, String, Option<&'static str>, Instant)>,
 }
 
 thread_local! {
@@ -576,19 +644,19 @@ fn mouse_in(hwnd: HWND) -> (f32, f32) {
 
 /// Draws the current state and hands it to Windows. False when there is nothing to show.
 unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
-    let now = with(|sh| (sh.state.clone(), sh.live.clone(), sh.offline, sh.since));
+    let now = with(|sh| (sh.state.clone(), sh.live.clone(), sh.trouble, sh.since));
     if !matches!(now.0, State::Hidden) {
         ui.last = Some(now);
     } else if ui.vis <= 0.0 {
         ui.last = None;
     }
-    let Some((state, live, offline, since)) = &ui.last else { return false };
+    let Some((state, live, trouble, since)) = &ui.last else { return false };
     let sc = ui.anchor.2;
     if ui.fonts.as_ref().map(|f| f.scale) != Some(sc) {
         ui.fonts = Some(Fonts::new(sc));
     }
     let Some(f) = &ui.fonts else { return false };
-    let Some(d) = draw(state, live, *offline, since.elapsed().as_secs_f32(), ui.level, ui.t0.elapsed().as_secs_f32(), mouse_in(hwnd), f) else { return false };
+    let Some(d) = draw(state, live, *trouble, since.elapsed().as_secs_f32(), ui.level, ui.t0.elapsed().as_secs_f32(), mouse_in(hwnd), f) else { return false };
     // it comes up 4 px while it fades in
     let e = ui.vis * ui.vis * (3.0 - 2.0 * ui.vis);
     let (w, h) = (d.c.pic.w, d.c.pic.h);
@@ -622,7 +690,7 @@ fn act(a: Act) {
         Act::OpenSettings => return crate::tray::open_dashboard(),
         Act::Copy(t) => {
             return match crate::paste::copy(&t) {
-                true => crate::messages::copied().show(),
+                true => crate::messages::copied(crate::paste::Why::NoBox).show(),
                 false => crate::messages::copy_failed().show(),
             }
         }
@@ -686,10 +754,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             sh.since += dt;
                         }
                         if matches!(&sh.state, State::Say(m) if sh.since.elapsed().as_secs_f32() > m.secs) && sh.serial == ui.serial {
-                            sh.state = State::Hidden;
-                            sh.serial += 1;
-                            ui.target = 0.0;
-                            MESSAGE.store(false, Ordering::SeqCst);
+                            sh.set(State::Hidden);
+                            ui.serial = sh.serial;
+                            ui.target = if matches!(sh.state, State::Hidden) { 0.0 } else { 1.0 };
                         }
                         sh.state.clone()
                     });
@@ -773,26 +840,31 @@ pub fn start() {
 
 // ------------------------------------------------------------------ pictures of every state, with nothing on screen
 
-/// Every state once: its name, the state, the words heard, is the link down.
-pub fn samples() -> Vec<(String, State, &'static str, bool)> {
+/// Every state once: its name, the state, the words heard, what is wrong with the link.
+pub fn samples() -> Vec<(String, State, &'static str, Option<&'static str>)> {
+    use crate::deepgram::Trouble;
     let style = || Some("Formal".to_string());
     let long = "so I was just asking you about that because it looks cool. yaar this cool obviously.";
+    let on = |style: Option<String>| State::Listening { style };
     let mut v = vec![
-        ("listening", State::Listening { style: None }, "", false),
-        ("listening-first-word", State::Listening { style: None }, "so", false),
-        ("listening-words", State::Listening { style: None }, long, false),
-        ("listening-formal", State::Listening { style: style() }, long, false),
-        ("listening-formal-quiet", State::Listening { style: style() }, "", false),
-        ("listening-offline", State::Listening { style: None }, long, true),
-        ("listening-long-style", State::Listening { style: Some("Friendly but short, for the family group".into()) }, "kal milte hain", false),
-        ("writing", State::Writing { style: None }, "", false),
-        ("writing-words", State::Writing { style: None }, long, false),
-        ("writing-formal", State::Writing { style: style() }, long, false),
+        ("listening", on(None), "", None),
+        ("listening-first-word", on(None), "so", None),
+        ("listening-words", on(None), long, None),
+        ("listening-formal", on(style()), long, None),
+        ("listening-formal-quiet", on(style()), "", None),
+        ("listening-offline", on(None), long, Some(Trouble::Offline.while_recording())),
+        ("listening-down", on(style()), long, Some(Trouble::Down.while_recording())),
+        ("listening-key", on(None), "", Some(Trouble::Key.while_recording())),
+        ("listening-credit", on(None), "", Some(Trouble::Credit.while_recording())),
+        ("listening-long-style", on(Some("Friendly but short, for the family group".into())), "kal milte hain", None),
+        ("writing", State::Writing { style: None }, "", None),
+        ("writing-words", State::Writing { style: None }, long, None),
+        ("writing-formal", State::Writing { style: style() }, long, None),
     ]
     .into_iter()
     .map(|(n, s, l, o)| (n.to_string(), s, l, o))
     .collect::<Vec<_>>();
-    v.extend(crate::messages::all().into_iter().enumerate().map(|(i, m)| (format!("say-{:02}", i + 1), State::Say(m), "", false)));
+    v.extend(crate::messages::all().into_iter().enumerate().map(|(i, m)| (format!("say-{:02}", i + 1), State::Say(m), "", None)));
     v
 }
 
@@ -815,8 +887,8 @@ pub fn shots(dir: &std::path::Path) {
     let mut report = String::new();
     for sc in [1.0, 1.25, 1.5, 2.0] {
         let f = Fonts::new(sc);
-        for (name, state, live, offline) in samples() {
-            let Some(mut d) = draw(&state, live, offline, 1.5, 0.75, 2.3, (-9.0, -9.0), &f) else { continue };
+        for (name, state, live, trouble) in samples() {
+            let Some(mut d) = draw(&state, live, trouble, 1.5, 0.75, 2.3, (-9.0, -9.0), &f) else { continue };
             let (l, r) = d.blank();
             report += &format!("{:>3}%  {l:>3} left  {r:>3} right  {:>4} wide  {name}\n", sc * 100.0, d.body.w);
             let raw: Vec<u8> = d.c.pic.px().iter().flat_map(|p| {
@@ -840,9 +912,9 @@ mod tests {
     fn same_room_at_both_ends() {
         for sc in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
             let f = Fonts::new(sc);
-            for (name, state, live, offline) in samples() {
-                let mut d = draw(&state, live, offline, 1.0, 0.75, 2.3, (-9.0, -9.0), &f).expect("a pill");
-                let round_end = matches!(row(&state, live, offline, 1.0).last(), Some(It::Button(..) | It::Close(_)));
+            for (name, state, live, trouble) in samples() {
+                let mut d = draw(&state, live, trouble, 1.0, 0.75, 2.3, (-9.0, -9.0), &f).expect("a pill");
+                let round_end = matches!(row(&state, live, trouble, 1.0).last(), Some(It::Button(..) | It::Close(_)));
                 let (l, r) = d.blank();
                 let want = if round_end { (d.body.h - (22.0 * sc).round()) / 2.0 } else { l as f32 };
                 assert!((r as f32 - want).abs() <= 1.0 + sc, "{name} at {sc}: {l} left, {r} right");
@@ -857,8 +929,30 @@ mod tests {
         assert!(f.fit("Formal", 120.0) == "Formal");
         let cut = f.fit("Friendly but short, for the family group", 120.0);
         assert!(cut.ends_with('…') && f.width(&cut, false) <= 120.0);
-        let wide = |words: &str| draw(&State::Listening { style: None }, words, false, 0.0, 0.0, 0.0, (0.0, 0.0), &f).unwrap().body.w;
+        let wide = |words: &str| draw(&State::Listening { style: None }, words, None, 0.0, 0.0, 0.0, (0.0, 0.0), &f).unwrap().body.w;
         assert_eq!(wide(&"word ".repeat(12)), wide(&"another ".repeat(16)));
+    }
+
+    /// Late words of the last recording never show up in the next, and what matters waits until you have finished.
+    #[test]
+    fn one_recording_never_talks_into_the_next() {
+        let first = show(State::Listening { style: None });
+        live(first, "one");
+        let second = show(State::Listening { style: None });
+        live(first, "late words");
+        trouble(first, Some("late"));
+        assert!(with(|sh| sh.live.is_empty() && sh.trouble.is_none()));
+        live(second, "two");
+        assert_eq!(with(|sh| sh.live.clone()), "two");
+        report(say("Pasted", "3 words")); // of the first one: in the way now
+        report(say("No internet", "saved").problem().stay(8.0));
+        report(say("No internet", "saved").problem().stay(8.0));
+        assert_eq!(said(), "listening\nthen: No internet | saved");
+        show(State::Hidden);
+        assert_eq!(said(), "No internet | saved");
+        assert!(message_open());
+        close_message();
+        assert_eq!((said().as_str(), message_open()), ("hidden", false));
     }
 
     #[test]

@@ -161,7 +161,7 @@ pub fn mine() -> Vec<(String, String)> {
         s["styles"] = serde_json::json!(list);
         s.as_object_mut().map(|o| o.remove("custom"));
         if let Ok(t) = serde_json::to_string_pretty(&s) {
-            let _ = std::fs::write(crate::util::home().join("settings.json"), t);
+            crate::util::write_safely(&crate::util::home().join("settings.json"), t.as_bytes());
         }
     }
     s["styles"].as_array().map(|a| a.iter().filter_map(|v| {

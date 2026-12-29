@@ -7,7 +7,6 @@ use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, KBDLLHOOKSTRUCT, MSG,
     WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
@@ -35,21 +34,12 @@ pub fn recording() -> bool {
     RECORDING.load(Ordering::SeqCst)
 }
 
-fn send(e: Event) {
+pub fn send(e: Event) {
     if let Some(tx) = TX.get() {
         if let Ok(tx) = tx.lock() {
             let _ = tx.send(e);
         }
     }
-}
-
-fn tap_mask() {
-    let k = |up: bool| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MASK, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 } },
-    };
-    let seq = [k(false), k(true)];
-    unsafe { SendInput(2, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
 }
 
 unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -105,7 +95,7 @@ pub fn start(tx: Sender<Event>) {
     let _ = MASK_TX.set(Mutex::new(mtx));
     std::thread::spawn(move || {
         for () in mrx {
-            tap_mask();
+            crate::paste::press(&[(VK_MASK, false), (VK_MASK, true)]);
         }
     });
     std::thread::spawn(|| unsafe {

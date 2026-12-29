@@ -1,13 +1,26 @@
-//! Paste: text onto the clipboard, Ctrl+V, then the old clipboard text back.
+//! Puts your words where you were typing: onto the clipboard, then Ctrl+V. They stay on the clipboard, so if the paste
+//! did not land, Ctrl+V still has them.
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData};
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, HWND};
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VK_CONTROL,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsWindow, SetForegroundWindow, GUITHREADINFO,
+};
+
+use crate::tray::wide;
+use crate::util::log;
 
 const CF_UNICODETEXT: u32 = 13;
+/// Marks the keys Sondar presses itself, so its own shortcut never reacts to them.
+pub const OURS: usize = 0x534F_4E44;
+
+// ------------------------------------------------------------------ the clipboard
 
 fn open() -> bool {
     for _ in 0..20 {
@@ -16,6 +29,7 @@ fn open() -> bool {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    log("the clipboard is busy");
     false
 }
 
@@ -25,150 +39,230 @@ pub(crate) fn get_text() -> Option<Vec<u16>> {
     }
     let out = unsafe {
         let h = GetClipboardData(CF_UNICODETEXT);
-        if h.is_null() {
+        let p = if h.is_null() { std::ptr::null() } else { GlobalLock(h) as *const u16 };
+        if p.is_null() {
             None
         } else {
-            let p = GlobalLock(h) as *const u16;
-            if p.is_null() {
-                None
-            } else {
-                let mut n = 0;
-                while *p.add(n) != 0 {
-                    n += 1;
-                }
-                let v = std::slice::from_raw_parts(p, n + 1).to_vec();
-                GlobalUnlock(h);
-                Some(v)
-            }
+            let all = std::slice::from_raw_parts(p, GlobalSize(h) / 2);
+            let mut v: Vec<u16> = all.iter().copied().take_while(|&c| c != 0).collect();
+            v.push(0);
+            GlobalUnlock(h);
+            Some(v)
         }
     };
     unsafe { CloseClipboard() };
     out
 }
 
-fn set_text(w: &[u16]) -> bool {
+/// `private`: Windows leaves it out of the clipboard history (Win + V) and does not send it to your other devices.
+fn set_text(text: &str, private: bool) -> bool {
+    // the clipboard's own rule for a new line; old text boxes show nothing else as one
+    let w = wide(&text.replace("\r\n", "\n").replace('\n', "\r\n"));
     if !open() {
         return false;
     }
     unsafe {
-        EmptyClipboard();
-        let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
-        if !h.is_null() {
-            let p = GlobalLock(h) as *mut u16;
-            std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+        let put = |format: u32, data: &[u8]| {
+            let h = GlobalAlloc(GMEM_MOVEABLE, data.len());
+            let p = if h.is_null() { std::ptr::null_mut() } else { GlobalLock(h) as *mut u8 };
+            if p.is_null() {
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
             GlobalUnlock(h);
-            SetClipboardData(CF_UNICODETEXT, h as _);
+            let ok = !SetClipboardData(format, h as _).is_null(); // from here on it belongs to Windows
+            if !ok {
+                GlobalFree(h);
+            }
+            ok
+        };
+        EmptyClipboard();
+        let ok = put(CF_UNICODETEXT, std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2));
+        if private {
+            for name in ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"] {
+                put(RegisterClipboardFormatW(wide(name).as_ptr()), &0u32.to_le_bytes());
+            }
         }
         CloseClipboard();
-    }
-    true
-}
-
-fn key(vk: u16, up: bool) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: 0 },
-        },
+        if !ok {
+            log("the clipboard did not take the text");
+        }
+        ok
     }
 }
 
-/// Waits until Ctrl, Alt, Shift and Win are up (at most 2 s), so Ctrl+V is not Ctrl+Alt+V.
-fn wait_for_keys() {
-    let until = Instant::now() + Duration::from_secs(2);
-    let held = || [0x11, 0x12, 0x10, 0x5B, 0x5C].iter().any(|&vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0);
-    while held() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(15));
-    }
+/// Puts text on the clipboard, as if you had copied it yourself.
+pub fn copy(text: &str) -> bool {
+    set_text(text, false)
 }
 
-/// Pastes with Ctrl+V. The text stays on the clipboard afterwards, so if the paste did not land
-/// (focus moved, a field that takes no typing), Ctrl+V still has it.
-pub fn deliver(text: &str) -> bool {
-    wait_for_keys();
-    let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    if !set_text(&w) {
-        crate::util::log("clipboard busy");
-        return false;
-    }
-    let v = 0x56;
-    let seq = [key(VK_CONTROL, false), key(v, false), key(v, true), key(VK_CONTROL, true)];
-    unsafe { SendInput(seq.len() as u32, seq.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
-    true
+// ------------------------------------------------------------------ where to
+
+/// The window you were in when you finished.
+#[derive(Clone, Copy)]
+pub struct Target(isize);
+
+pub enum Put {
+    Pasted,
+    Copied(Why),
+    /// not even the clipboard took it
+    Failed,
 }
 
-static TARGET: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// Why it was only copied.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Why {
+    /// nowhere to type
+    NoBox,
+    /// the window runs as administrator: Windows lets no other program type into it
+    Admin,
+}
 
-fn class_of(h: windows_sys::Win32::Foundation::HWND) -> String {
+fn front() -> HWND {
+    unsafe { GetForegroundWindow() }
+}
+
+fn class_of(h: HWND) -> String {
+    if h.is_null() {
+        return "nothing".into();
+    }
     let mut buf = [0u16; 64];
-    let n = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClassNameW(h, buf.as_mut_ptr(), 64) }.max(0) as usize;
+    let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), 64) }.max(0) as usize;
     String::from_utf16_lossy(&buf[..n])
 }
 
-fn typable(h: windows_sys::Win32::Foundation::HWND) -> bool {
+/// The desktop, the taskbar and Sondar itself are no places to type.
+fn typable(h: HWND) -> bool {
     !h.is_null() && !matches!(class_of(h).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "SondarPill" | "SondarDashboard" | "SondarTray")
 }
 
-/// Remembers the window in front at the moment you finish (before the keys are let go), so the text
-/// goes there even if letting go of Win moves the focus to the taskbar or Start. On the desktop or the
-/// taskbar it remembers nothing, so focus is never pulled back to an older window.
-pub fn remember() {
-    let h = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
-    TARGET.store(if typable(h) { h as isize } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+/// The focus is somewhere you did not put it: letting go of the Windows key can open Start or select the taskbar.
+fn slipped(h: HWND) -> bool {
+    !typable(h) || matches!(class_of(h).as_str(), "Windows.UI.Core.CoreWindow" | "XamlExplorerHostIslandWindow" | "TopLevelWindowForOverflowXamlIsland" | "ForegroundStaging")
+}
+
+/// Remembers the window in front, before the keys are let go. On the desktop or the taskbar: nothing.
+pub fn target() -> Target {
+    let h = front();
+    Target(if typable(h) { h as isize } else { 0 })
+}
+
+/// Are you still where you finished?
+pub fn still_there(t: Target) -> bool {
+    t.0 != 0 && front() as isize == t.0
+}
+
+/// Ctrl, Alt, Shift and Win are up (waits 2 s at most): with Win still down, Ctrl+V would mean something else.
+fn keys_up() -> bool {
+    let until = Instant::now() + Duration::from_secs(2);
+    while [0x11, 0x12, 0x10, 0x5B, 0x5C].iter().any(|&vk| unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0) {
+        if Instant::now() > until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
 }
 
 /// Brings `t` to the front. Windows only lets the app the user last used do that, so join its input for a moment.
-unsafe fn bring_back(t: windows_sys::Win32::Foundation::HWND) -> bool {
-    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow};
-    let fg = GetForegroundWindow();
-    let me = GetCurrentThreadId();
-    let them = GetWindowThreadProcessId(fg, std::ptr::null_mut());
-    let joined = them != 0 && them != me && AttachThreadInput(me, them, 1) != 0;
-    SetForegroundWindow(t);
-    if joined {
-        AttachThreadInput(me, them, 0);
+fn bring_back(t: HWND) -> bool {
+    unsafe {
+        let me = GetCurrentThreadId();
+        let them = GetWindowThreadProcessId(front(), std::ptr::null_mut());
+        let joined = them != 0 && them != me && AttachThreadInput(me, them, 1) != 0;
+        SetForegroundWindow(t);
+        if joined {
+            AttachThreadInput(me, them, 0);
+        }
     }
     std::thread::sleep(Duration::from_millis(60));
-    GetForegroundWindow() == t
+    front() == t
 }
 
-/// Is there somewhere to type? If the focus slipped to the taskbar or the desktop, it goes back to
-/// the window you started in. Only when there is none: no, and the card shows the text instead.
-pub fn can_paste() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow};
-    unsafe {
-        let h = GetForegroundWindow();
-        let t = TARGET.load(std::sync::atomic::Ordering::Relaxed) as windows_sys::Win32::Foundation::HWND;
-        if t.is_null() || IsWindow(t) == 0 {
-            // you finished on the desktop or the taskbar: paste only if something typable is in front now
-            if typable(h) {
-                return true;
-            }
-            crate::util::log(&format!("nowhere to paste (focus on {})", if h.is_null() { "nothing".into() } else { class_of(h) }));
-            return false;
-        }
-        if h == t {
-            return true;
-        }
-        // the focus moved after you finished (letting go of Win opens Start or the taskbar): back to your window
-        let seen = if h.is_null() { "nothing".to_string() } else { class_of(h) };
-        wait_for_keys();
+/// The window the words go to: the one you are in. If the focus only slipped, yours is brought back first. A window you
+/// went to yourself is never taken away from you.
+fn settle(t: Target) -> HWND {
+    let t = t.0 as HWND;
+    let seen = front();
+    if !slipped(seen) || seen == t || t.is_null() || unsafe { IsWindow(t) } == 0 {
+        return seen;
+    }
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
         if bring_back(t) {
-            crate::util::log(&format!("focus was on {seen}: put back on {}", class_of(t)));
-            return true;
+            log(&format!("the focus was on {}: put back on {}", class_of(seen), class_of(t)));
+            return t;
         }
-        crate::util::log(&format!("could not put focus back from {seen}: showed the card"));
-        false
+        if !slipped(front()) {
+            break; // you went somewhere yourself
+        }
+    }
+    front()
+}
+
+/// A program running as administrator takes no keys from one that is not: the paste would silently go nowhere.
+/// Windows does not even let us look at such a program, and that is how it is recognised.
+fn out_of_reach(h: HWND) -> bool {
+    use windows_sys::Win32::Security::TOKEN_QUERY;
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, &mut pid);
+        let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if p.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut token = std::ptr::null_mut();
+        let denied = OpenProcessToken(p, TOKEN_QUERY, &mut token) == 0 && GetLastError() == ERROR_ACCESS_DENIED;
+        if !token.is_null() {
+            CloseHandle(token);
+        }
+        CloseHandle(p);
+        denied
     }
 }
 
-/// Is a text box focused in the window in front? A blinking cursor says yes (classic apps, Chrome,
-/// Edge, Electron). Without one, UI Automation is asked what has focus: an edit field, or anything
-/// with a value you can change. If the app does not answer in time, yes: paste as before.
-pub fn has_field() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO};
-    let h = unsafe { GetForegroundWindow() };
+/// Pastes with Ctrl+V into the window you are in. Nowhere to type there: your words are only copied.
+pub fn put(text: &str, t: Target) -> Put {
+    let up = keys_up();
+    let h = settle(t);
+    let why = if !up || !typable(h) || (slipped(h) && h as isize != t.0) {
+        Some(Why::NoBox)
+    } else if out_of_reach(h) {
+        Some(Why::Admin)
+    } else if !has_field(h) {
+        Some(Why::NoBox)
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        log(&format!("nowhere to paste ({why:?}, focus on {}): copied instead", class_of(h)));
+        return if copy(text) { Put::Copied(why) } else { Put::Failed };
+    }
+    if !set_text(text, true) {
+        return Put::Failed;
+    }
+    press(&[(VK_CONTROL, false), (0x56, false), (0x56, true), (VK_CONTROL, true)]);
+    Put::Pasted
+}
+
+/// Presses keys (true: lets one go), marked as ours.
+pub fn press(keys: &[(u16, bool)]) {
+    let seq: Vec<INPUT> = keys
+        .iter()
+        .map(|&(vk, up)| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: if up { KEYEVENTF_KEYUP } else { 0 }, time: 0, dwExtraInfo: OURS } },
+        })
+        .collect();
+    unsafe { SendInput(seq.len() as u32, seq.as_ptr(), size_of::<INPUT>() as i32) };
+}
+
+// ------------------------------------------------------------------ is there a text box
+
+/// Is a text box focused in this window? A blinking cursor says yes (classic apps, Chrome, Edge, Electron). Without one,
+/// UI Automation is asked what has focus: an edit field, or anything with a value you can change. If the app does not
+/// answer in time, yes: paste as before.
+pub fn has_field(h: HWND) -> bool {
     if h.is_null() {
         return false;
     }
@@ -177,7 +271,7 @@ pub fn has_field() -> bool {
     }
     unsafe {
         let mut gi: GUITHREADINFO = std::mem::zeroed();
-        gi.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        gi.cbSize = size_of::<GUITHREADINFO>() as u32;
         if GetGUIThreadInfo(GetWindowThreadProcessId(h, std::ptr::null_mut()), &mut gi) != 0 && !gi.hwndCaret.is_null() {
             return true;
         }
@@ -186,15 +280,7 @@ pub fn has_field() -> bool {
     std::thread::spawn(move || {
         let _ = tx.send(focused_is_text());
     });
-    match rx.recv_timeout(Duration::from_millis(300)) {
-        Ok(Some(yes)) => {
-            if !yes {
-                crate::util::log(&format!("no text box focused in {}", class_of(h)));
-            }
-            yes
-        }
-        _ => true,
-    }
+    !matches!(rx.recv_timeout(Duration::from_millis(300)), Ok(Some(false)))
 }
 
 /// What UI Automation says has focus: Some(true) for a place to type, Some(false) for none, None if it could not tell.
@@ -216,8 +302,8 @@ fn focused_is_text() -> Option<bool> {
     }
 }
 
-/// Puts text on the clipboard (the dashboard's Copy button).
-pub fn copy(text: &str) -> bool {
-    let w: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    set_text(&w)
+/// `--focus-check`: what would happen to a paste right now, written to the log.
+pub fn check() {
+    let h = front();
+    log(&format!("focus check: {}, typable {}, administrator {}, text box {}", class_of(h), typable(h), out_of_reach(h), has_field(h)));
 }

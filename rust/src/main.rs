@@ -140,9 +140,9 @@ fn main() {
                     log(&format!("could not start: {e}"));
                     util::sound("error");
                     if e.contains("key") {
-                        pill::notice(pill::Icon::Err, "Add your Deepgram key in Settings", "", None, 6);
+                        pill::notice(pill::Icon::Err, "Add your Deepgram key in Settings", "", None, 4);
                     } else {
-                        pill::notice(pill::Icon::Err, "No microphone found", "", None, 5);
+                        pill::notice(pill::Icon::Err, "No microphone found", "", None, 3);
                     }
                 }
             },
@@ -237,15 +237,21 @@ fn finish(s: Session) {
     let polish_ms = heard.elapsed().as_millis();
     let got_final = stopped.elapsed().as_millis();
     if text.is_empty() {
-        util::sound("error");
+        if spoke >= 1.0 || saved.is_some() {
+            util::sound("error"); // no error sound for a quick tap by mistake
+        }
         if let Some(f) = saved {
             pill::notice(pill::Icon::Err, "No internet", "saved", Some(("Retry", pill::Act::Retry(f.to_string_lossy().into()))), 20);
             return;
         }
         let peak = audio::PEAK.load(Ordering::Relaxed);
         log(&format!("nothing heard (mic peak {peak} of 32767)"));
+        if spoke < 1.0 {
+            pill::show(pill::State::Hidden); // a quick tap by mistake: just close
+            return;
+        }
         let hint = if peak < 1500 { "check your mic" } else { "try a bit closer" };
-        pill::notice(pill::Icon::Warn, "Nothing heard", hint, None, 4);
+        pill::notice(pill::Icon::Warn, "Nothing heard", hint, None, 2);
         return;
     }
     let busy = polish::WHY.load(Ordering::Relaxed) != polish::OK;
@@ -338,13 +344,13 @@ fn pill_demo() {
     wait();
     pill::notice(Icon::Warn, "Nothing heard", "check your mic", None, 4);
     wait();
-    pill::notice(Icon::Err, "No microphone found", "", None, 5);
+    pill::notice(Icon::Err, "No microphone found", "", None, 3);
     wait();
     pill::show(State::Pasted { words: 30, note: Some("as spoken, clean-up unavailable".into()), style: None });
     wait();
     pill::show(State::Cancelled);
     wait();
-    pill::notice(Icon::Err, "Add your Deepgram key in Settings", "", None, 6);
+    pill::notice(Icon::Err, "Add your Deepgram key in Settings", "", None, 4);
     wait();
     log(&format!("pill demo done, {} MB", memory_mb()));
 }

@@ -266,8 +266,8 @@ slint::slint! {
         in property <int> glass;
         callback set-glass(int);
         in property <bool> cleanup-on;
-        in property <bool> rest-on;
         in property <string> groq-left;
+        in property <string> dg-balance: "Checking...";
         callback set-flag(string, bool);
         callback open-url(string);
         in property <[string]> words;
@@ -452,7 +452,7 @@ slint::slint! {
                             }
                             HorizontalLayout { spacing: 10px; height: 28px;
                                 Text { text: "Deepgram credit"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                Text { text: "Shown in your Deepgram account"; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
+                                Text { text: root.dg-balance; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
                                 VerticalLayout { alignment: center; Btn { label: "Open"; clicked => { root.open-url("https://console.deepgram.com/"); } } }
                             }
                         }
@@ -460,9 +460,6 @@ slint::slint! {
                             title: "How Sondar behaves";
                             Switch { label: "Clean up what I say"; what: "Ctrl + Win removes fillers and fixes mistakes. Off: your words go out exactly as heard. Styles always clean up.";
                                 on: root.cleanup-on; flipped(v) => { root.set-flag("cleanup", v); } }
-                            Rectangle { height: 1px; background: T.edge; }
-                            Switch { label: "Small bar at the bottom of the screen"; what: "Click it to start talking. It hides during full-screen videos, games and presentations.";
-                                on: root.rest-on; flipped(v) => { root.set-flag("rest_bar", v); } }
                         }
                         Card {
                             title: "Look";
@@ -499,20 +496,7 @@ slint::slint! {
                         stv := VerticalLayout { width: stf.width;
                         padding: 14px; spacing: 12px; alignment: start;
                         Text { text: "Styles"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Rectangle { border-radius: 12px; background: T.card; border-width: 1px; border-color: T.edge;
-                            VerticalLayout { padding: 14px; spacing: 10px;
-                                Text { text: "How to use a style"; font-size: 15px; font-weight: 700; color: T.ink; }
-                                HorizontalLayout { spacing: 6px; height: 26px;
-                                    KeyS { t: "Ctrl"; } KeyS { t: "Win"; }
-                                    Text { text: "  Start talking. Press them again to paste it, cleaned up, in the language you spoke."; font-size: 13px; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                }
-                                HorizontalLayout { spacing: 6px; height: 26px;
-                                    KeyS { t: "Ctrl"; } KeyS { t: "Shift"; } KeyS { t: "Win"; }
-                                    Text { text: "  Finish with these instead, and it is written in the style you pick below."; font-size: 13px; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                                }
-                                Text { text: "You can also start with Ctrl + Shift + Win. Esc cancels."; font-size: 12px; color: T.sub; }
-                            }
-                        }
+                        Text { text: "Ctrl + Win cleans up what you say, in the language you spoke. Ctrl + Shift + Win also writes it in the style you pick."; color: T.sub; }
                         Rectangle { border-radius: 12px; background: T.card; border-width: 1px; border-color: T.edge; clip: true;
                             VerticalLayout {
                                 StyleRow { name: "Formal"; on: root.mode == "formal"; clicked => { root.pick-style("formal"); }
@@ -943,7 +927,6 @@ fn fill(app: &App) {
     let s = crate::util::load_json("settings.json");
     show_styles(app);
     app.set_cleanup_on(s["cleanup"].as_bool().unwrap_or(true));
-    app.set_rest_on(s["rest_bar"].as_bool().unwrap_or(true));
     app.set_groq_left(groq_left().into());
     let args: Vec<String> = std::env::args().collect();
     let bg = args.iter().position(|x| x == "--bg").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok());
@@ -970,6 +953,35 @@ fn show_keys(app: &App) {
     let get = |n: &str| { let k = crate::util::key(n); if k.is_empty() { String::new() } else { mask(&k) } };
     app.set_dg_saved(get("deepgram").into());
     app.set_groq_saved(get("groq").into());
+}
+
+static DG_BAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+const WM_BALANCE: u32 = 0x8000 + 7;
+
+/// What is left on the Deepgram account. Needs a key with admin or owner rights; read once per opening.
+fn deepgram_balance() -> String {
+    let k = crate::util::key("deepgram");
+    if k.is_empty() { return "Add your Deepgram key first".into(); }
+    let t = std::time::Duration::from_secs(8);
+    let get = |url: &str| ureq::get(url).timeout(t).set("Authorization", &format!("Token {k}")).call();
+    let projects: serde_json::Value = match get("https://api.deepgram.com/v1/projects") {
+        Ok(r) => serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or_default(),
+        Err(ureq::Error::Status(..)) => return "This key can't read the balance".into(),
+        Err(_) => return "Can't check right now".into(),
+    };
+    let Some(id) = projects["projects"][0]["project_id"].as_str() else { return "No project on this key".into() };
+    match get(&format!("https://api.deepgram.com/v1/projects/{id}/balances")) {
+        Ok(r) => {
+            let v: serde_json::Value = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or_default();
+            let list = v["balances"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() { return "No credit left".into(); }
+            let amount: f64 = list.iter().filter_map(|b| b["amount"].as_f64()).sum();
+            let units = list[0]["units"].as_str().unwrap_or("usd");
+            if units.eq_ignore_ascii_case("usd") { format!("${amount:.2} left") } else { format!("{amount:.0} {units} left") }
+        }
+        Err(ureq::Error::Status(..)) => "This key can't read the balance. It needs admin rights.".into(),
+        Err(_) => "Can't check right now".into(),
+    }
 }
 
 /// Asks the service whether the key works, before saving it.
@@ -1013,7 +1025,6 @@ pub fn run(measure: bool) {
             if let Some(a) = weak2.upgrade() {
                 match name.as_str() {
                     "cleanup" => a.set_cleanup_on(on),
-                    "rest_bar" => a.set_rest_on(on),
                     _ => {}
                 }
             }
@@ -1167,9 +1178,20 @@ pub fn run(measure: bool) {
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         if measure { SetTimer(hwnd, 1, 12000, None); }
+        let h = hwnd as isize;
+        std::thread::spawn(move || {
+            let b = deepgram_balance();
+            *DG_BAL.lock().unwrap() = Some(b);
+            PostMessageW(h as HWND, WM_BALANCE, 0, 0);
+        });
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_BALANCE {
+                if let Some(b) = DG_BAL.lock().unwrap().take() { app.set_dg_balance(b.into()); }
+                redraw(hwnd);
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

@@ -19,7 +19,6 @@ const PAGE: &str = "https://github.com/utkarshalpha/sondar";
 // pages, as ui.rs counts them
 pub const HISTORY: i32 = 1;
 pub const SETTINGS: i32 = 4;
-pub const USAGE: i32 = 5;
 
 /// Opens the dashboard, or brings the open one to the front. Runs until it is closed. `measure`: it closes by itself, so
 /// that its memory can be measured. `page`: the one to begin with.

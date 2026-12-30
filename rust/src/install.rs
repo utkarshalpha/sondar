@@ -1,18 +1,36 @@
-//! A downloaded Sondar.exe installs itself on first run: it copies itself into
-//! %LOCALAPPDATA%\Programs\Sondar\native, adds a Start menu entry, starts with Windows, and shows up in
-//! Settings > Apps with an Uninstall. No admin rights, no separate installer to trust.
+//! What setup really does to the PC. Sondar goes into %LOCALAPPDATA%\Programs\Sondar\native, with a Start menu entry, the
+//! start with Windows if you want it, and an entry in Settings > Apps that removes it again. No admin rights.
+use std::cmp::Ordering;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::{tray::wide, util};
+
 const HIDDEN: u32 = 0x0800_0000; // CREATE_NO_WINDOW
-const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Sondar";
+
+/// The Sondar that is installed, compared with this one.
+pub enum Found {
+    Nothing,
+    Older(String),
+    Same,
+    Newer(String),
+}
+
+/// A test has folders of its own. It must not stop the Sondar you use, nor touch its entry in Settings > Apps.
+fn testing() -> bool {
+    std::env::var_os("SONDAR_HOME").is_some()
+}
+
+fn apps_entry() -> String {
+    format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Sondar{}", if testing() { " test" } else { "" })
+}
 
 fn home() -> PathBuf {
     PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("Sondar")
 }
 
-pub fn target() -> PathBuf {
+fn target() -> PathBuf {
     home().join("native").join("sondar-native.exe")
 }
 
@@ -20,20 +38,20 @@ fn menu() -> PathBuf {
     PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Start Menu\Programs")
 }
 
+fn at_start() -> PathBuf {
+    menu().join(r"Startup\Sondar.lnk")
+}
+
 fn hidden(cmd: &str, args: &[&str]) {
     let _ = Command::new(cmd).args(args).creation_flags(HIDDEN).status();
 }
 
-fn shortcut(link: &PathBuf, exe: &PathBuf, args: &str) {
-    let ps = format!(
-        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}');$s.TargetPath='{}';$s.Arguments='{}';$s.IconLocation='{},0';$s.Save()",
-        link.display(), exe.display(), args, exe.display()
-    );
-    hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps]);
-}
-
-fn at_start() -> PathBuf {
-    menu().join(r"Startup\Sondar.lnk")
+fn shortcut(link: &Path, args: &str) {
+    let quoted = |p: &Path| p.display().to_string().replace('\'', "''"); // a name like O'Brien
+    let (link, exe) = (quoted(link), quoted(&target()));
+    hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &format!(
+        "$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{link}');$s.TargetPath='{exe}';$s.Arguments='{args}';$s.IconLocation='{exe},0';$s.Save()"
+    )]);
 }
 
 /// Does Sondar start with Windows?
@@ -44,81 +62,140 @@ pub fn starts_with_windows() -> bool {
 /// Switches that on or off. false: it did not work.
 pub fn start_with_windows(on: bool) -> bool {
     if on {
-        shortcut(&at_start(), &target(), "");
+        shortcut(&at_start(), "");
     } else {
         let _ = std::fs::remove_file(at_start());
     }
     starts_with_windows() == on
 }
 
-/// True when this copy is already the installed one (or lives anywhere in Sondar's folder).
-fn installed_here() -> bool {
-    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
-    let home = home().canonicalize().ok();
-    matches!((me, home), (Some(m), Some(h)) if m.starts_with(&h))
-}
-
-/// Run from Downloads or anywhere else: install, start the installed copy, and tell the caller to quit.
-pub fn install_if_needed() -> bool {
+/// Is this file the downloaded setup, and not the installed program?
+pub fn is_setup() -> bool {
     let Ok(me) = std::env::current_exe() else { return false };
-    if installed_here() || !me.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("setup")) {
-        return false;
-    }
-    let exe = target();
-    let _ = std::fs::create_dir_all(exe.parent().unwrap());
-    // an older Sondar still running (the Python one, or an earlier copy) holds its files and the keys: stop it
-    let not_me = format!("PID ne {}", std::process::id()); // the download is called Sondar.exe too
-    hidden("taskkill", &["/F", "/IM", "Sondar.exe", "/FI", &not_me]);
-    hidden("taskkill", &["/F", "/IM", "sondar-native.exe", "/FI", &not_me]);
-    std::thread::sleep(std::time::Duration::from_millis(600));
-    if exe.exists() {
-        let _ = std::fs::rename(&exe, exe.with_extension("exe.old"));
-    }
-    if std::fs::copy(&me, &exe).is_err() {
-        crate::util::log("install: could not copy into Programs, running from here");
-        return false;
-    }
-    shortcut(&menu().join("Sondar.lnk"), &exe, "--open");
-    shortcut(&at_start(), &exe, "");
-    let e = exe.display().to_string();
-    for (name, kind, val) in [
-        ("DisplayName", "REG_SZ", "Sondar".to_string()),
-        ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION").to_string()),
-        ("Publisher", "REG_SZ", "Sondar (open source)".to_string()),
-        ("DisplayIcon", "REG_SZ", e.clone()),
-        ("UninstallString", "REG_SZ", format!("\"{e}\" --uninstall")),
-        ("InstallLocation", "REG_SZ", home().display().to_string()),
-        ("URLInfoAbout", "REG_SZ", "https://github.com/utkarshalpha/sondar".to_string()),
-        ("NoModify", "REG_DWORD", "1".to_string()),
-        ("NoRepair", "REG_DWORD", "1".to_string()),
-    ] {
-        hidden("reg", &["add", UNINSTALL_KEY, "/v", name, "/t", kind, "/d", &val, "/f"]);
-    }
-    crate::util::log(&format!("installed into {e}"));
-    let _ = Command::new(&exe).arg("--open").spawn();
-    true
+    let inside = matches!((me.canonicalize(), home().canonicalize()), (Ok(m), Ok(h)) if m.starts_with(&h));
+    !inside && me.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase().contains("setup"))
 }
 
-/// Settings > Apps > Uninstall: shortcuts and the Apps entry go, the program folder is removed once this copy
-/// has closed. Your settings, keys and history in .sondar stay, in case you come back.
-pub fn uninstall() {
-    hidden("taskkill", &["/F", "/IM", "sondar-native.exe", "/FI", &format!("PID ne {}", std::process::id())]);
-    let _ = std::fs::remove_file(menu().join("Sondar.lnk"));
-    let _ = std::fs::remove_file(at_start());
-    hidden("reg", &["delete", UNINSTALL_KEY, "/f"]);
-    let dir = home().join("native");
+pub fn found() -> Found {
+    if !target().exists() {
+        return Found::Nothing;
+    }
+    let there = installed_version();
+    match compare(&there, env!("CARGO_PKG_VERSION")) {
+        _ if there.is_empty() => Found::Same,
+        Ordering::Less => Found::Older(there),
+        Ordering::Equal => Found::Same,
+        Ordering::Greater => Found::Newer(there),
+    }
+}
+
+fn compare(a: &str, b: &str) -> Ordering {
+    let numbers = |v: &str| v.split('.').map(|n| n.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
+    numbers(a).cmp(&numbers(b))
+}
+
+fn installed_version() -> String {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
+    let (key, name, mut text) = (wide(&apps_entry()), wide("DisplayVersion"), [0u16; 32]);
+    let mut bytes = std::mem::size_of_val(&text) as u32;
+    let no = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), text.as_mut_ptr() as _, &mut bytes)
+    };
+    if no == 0 { String::from_utf16_lossy(&text).trim_end_matches('\0').into() } else { String::new() }
+}
+
+/// Every other Sondar on this PC closes, version 1 too: it holds the file and the shortcut keys.
+fn stop_the_others() {
+    if testing() {
+        return;
+    }
+    let not_me = format!("PID ne {}", std::process::id());
+    for name in ["Sondar.exe", "sondar-native.exe"] {
+        hidden("taskkill", &["/F", "/IM", name, "/FI", &not_me]);
+    }
+    std::thread::sleep(std::time::Duration::from_millis(600));
+}
+
+/// The Sondar that is there stays as it is until the new one has arrived whole.
+pub fn install(with_windows: bool) -> Result<(), String> {
+    let exe = target();
+    let (new, old) = (exe.with_extension("exe.new"), exe.with_extension("exe.old"));
+    let copied = std::fs::create_dir_all(home().join("native")).and_then(|_| std::env::current_exe()).and_then(|me| std::fs::copy(me, &new));
+    if let Err(e) = copied {
+        let _ = std::fs::remove_file(&new);
+        return Err(format!("Sondar could not be copied to {}. {e}", home().display()));
+    }
+    stop_the_others();
+    let _ = std::fs::remove_file(&old);
+    if exe.exists() && std::fs::rename(&exe, &old).is_err() {
+        let _ = std::fs::remove_file(&new);
+        return Err("The Sondar that is there is still in use. Close it, then try again.".into());
+    }
+    if let Err(e) = std::fs::rename(&new, &exe) {
+        let _ = std::fs::rename(&old, &exe);
+        return Err(format!("The new file could not be put in place. {e}"));
+    }
+    let _ = std::fs::remove_file(&old);
+    shortcut(&menu().join("Sondar.lnk"), "--open");
+    start_with_windows(with_windows);
+    let (key, e) = (format!(r"HKCU\{}", apps_entry()), exe.display().to_string());
+    for (name, kind, value) in [
+        ("DisplayName", "REG_SZ", "Sondar"),
+        ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION")),
+        ("Publisher", "REG_SZ", "Utkarsh Tiwari"),
+        ("DisplayIcon", "REG_SZ", &e),
+        ("UninstallString", "REG_SZ", &format!("\"{e}\" --uninstall")),
+        ("InstallLocation", "REG_SZ", &home().display().to_string()),
+        ("URLInfoAbout", "REG_SZ", "https://github.com/utkarshalpha/sondar"),
+        ("NoModify", "REG_DWORD", "1"),
+        ("NoRepair", "REG_DWORD", "1"),
+    ] {
+        hidden("reg", &["add", &key, "/v", name, "/t", kind, "/d", value, "/f"]);
+    }
+    util::log(&format!("installed into {e}"));
+    Ok(())
+}
+
+pub fn open_installed() {
+    let _ = Command::new(target()).arg("--open").spawn();
+}
+
+/// Takes Sondar off this PC, and with `data` everything it has kept. Its own file is still running: that goes in leave().
+pub fn remove(data: bool) -> Result<(), String> {
+    stop_the_others();
+    let kept = util::home();
+    // only ever the folder of that name, whatever the path says
+    if data && kept.file_name().is_some_and(|n| n == ".sondar") && kept.exists() && std::fs::remove_dir_all(&kept).is_err() {
+        return Err(format!("Some of your files are still open in another program. Close it, then try again. They are in {}", kept.display()));
+    }
+    for link in [menu().join("Sondar.lnk"), at_start()] {
+        let _ = std::fs::remove_file(link);
+    }
+    hidden("reg", &["delete", &format!(r"HKCU\{}", apps_entry()), "/f"]);
+    Ok(())
+}
+
+/// The last thing this process does: as soon as it has closed, its own folder goes too.
+pub fn leave() {
+    let (all, own) = (home(), home().join("native"));
     let _ = Command::new("cmd")
-        .args(["/C", &format!("ping -n 3 127.0.0.1 >nul & rmdir /S /Q \"{}\"", dir.display())])
+        .raw_arg(format!(
+            "/D /C \"(for /L %i in (1,1,15) do @if exist \"{0}\" (ping -n 2 127.0.0.1 >nul & rmdir /S /Q \"{0}\" 2>nul)) & rmdir \"{1}\" 2>nul\"",
+            own.display(), all.display()
+        ))
+        .current_dir(std::env::temp_dir()) // never in the folder that goes
         .creation_flags(HIDDEN)
         .spawn();
-    unsafe {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK};
-        let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        MessageBoxW(
-            std::ptr::null_mut(),
-            w("Sondar has been removed.\n\nYour settings and history are kept in the .sondar folder in your user folder, in case you come back.").as_ptr(),
-            w("Sondar").as_ptr(),
-            MB_OK | MB_ICONINFORMATION,
-        );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_compared_as_numbers() {
+        assert_eq!(compare("1.0.3", "2.0.0"), Ordering::Less);
+        assert_eq!(compare("2.0.10", "2.0.9"), Ordering::Greater);
+        assert_eq!(compare("2.0.0", "2.0.0"), Ordering::Equal);
     }
 }

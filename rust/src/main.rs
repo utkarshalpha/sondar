@@ -15,6 +15,7 @@ mod messages;
 mod paste;
 mod pill;
 mod polish;
+mod setup;
 mod styles;
 mod tape;
 mod tray;
@@ -85,17 +86,19 @@ fn main() {
         return pill_demo();
     }
     // draws the window without showing it: the steps come from a file, the pictures go beside it
-    if let Some(steps) = after("--dashboard-shots").map(std::path::Path::new) {
-        return dashboard::shots(&std::fs::read_to_string(steps).unwrap_or_default(), steps.parent().unwrap_or(steps));
+    for (what, draw) in [("--dashboard-shots", dashboard::shots as fn(&str, &std::path::Path)), ("--setup-shots", setup::shots)] {
+        if let Some(steps) = after(what).map(std::path::Path::new) {
+            return draw(&std::fs::read_to_string(steps).unwrap_or_default(), steps.parent().unwrap_or(steps));
+        }
     }
     if has("--dashboard") {
         return dashboard::run(has("--measure"), after("--page").and_then(|p| p.parse().ok()));
     }
     if has("--uninstall") {
-        return install::uninstall();
+        return setup::run(true);
     }
-    if install::install_if_needed() {
-        return; // the installed copy has started
+    if install::is_setup() {
+        return setup::run(false);
     }
     if tray::already_running(has("--open")) {
         return; // one copy only; the running one opens the dashboard

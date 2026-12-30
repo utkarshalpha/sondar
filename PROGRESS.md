@@ -13,10 +13,10 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 | 2 | The window: Home, where everything fits, and History, which can be deleted and says what happened | done |
 | 3 | The window: Styles, where deleting asks first, and Dictionary, where a long list can be scrolled and Undo brings a word back | done |
 | 4 | The window: Settings, where the language can be picked, and Usage | done |
-| 5 | Setup that asks first, and removes itself cleanly | now |
+| 5 | Setup that asks first, and removes itself cleanly | done |
 | 6 | README, privacy policy, licence notices, code signing files | next |
 | 7 | Film | next |
-| 8 | Full test, then release 2.0 | waits for a yes |
+| 8 | Full test (now), then release 2.0 | waits for a yes |
 
 ## Before the release
 
@@ -177,3 +177,4 @@ exe              about 7.3 MB
 - Every divider is equally thin, at every screen size.
 - Settings and Usage look as before. New: the language can be picked, "Only the main voice" and "Start with Windows" have a switch, a saved key takes one line and Replace opens the box. Settings says where your words go and how much memory Sondar uses; Usage says how long you spoke this month.
 - Two languages: English and Hinglish. The third one, which wrote Hindi as English, is gone, because the styles do that. Whoever had it gets Hinglish.
+- Setup has a window now and asks before it installs, updates or removes. The Sondar that is there stays as it is until the new one has arrived whole. Removing keeps your settings, keys and history unless you choose to delete them.

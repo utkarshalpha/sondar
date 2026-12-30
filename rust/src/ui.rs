@@ -1062,13 +1062,13 @@ slint::slint! {
                                 : root.step == 5 ? root.problem
                                 : root.step == 6 ? "This removes the program and its shortcuts. It no longer starts with Windows."
                                 : root.my-data ? "Your settings, keys, history and recordings are deleted too."
-                                : "Your settings, keys, history and recordings are still in " + root.folder; }
+                                : "Your settings, keys, history and recordings are still in\n" + root.folder; }
                     }
                 }
                 Rectangle { vertical-stretch: 1; min-height: 0px;
                     if root.step <= 1: VerticalLayout { alignment: start; spacing: 16px;
                         Switch { label: "Start with Windows"; what: "It waits quietly in the background. You can change this later."; enter: false; on: root.with-windows; flipped(v) => { root.with-windows = v; } }
-                        Text { text: (root.needs-key ? "You need a key from Deepgram, and Sondar shows you how to get one. " : "") + "Your voice goes to Deepgram, and the text to Groq if you add a key for it too. Nothing goes to us. Setup installs Sondar only for your own Windows account."; font-size: 13px; color: T.sub; wrap: word-wrap; }
+                        Text { text: (root.needs-key ? "You need a key from Deepgram, and Sondar shows you how to get one. " : "") + "Your voice goes to Deepgram, the text to Groq. Nothing goes to us."; font-size: 13px; color: T.sub; wrap: word-wrap; }
                         HorizontalLayout { alignment: start; Link { label: "Privacy policy"; clicked => { root.go("https://github.com/utkarshalpha/sondar/blob/main/PRIVACY.md"); } } }
                     }
                     // the bars from the pill: it can take a few seconds

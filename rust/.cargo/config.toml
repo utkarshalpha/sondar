@@ -1,3 +1,7 @@
 # The program carries its own copy of the C runtime: it starts on a PC that never had Visual C++ installed.
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# The checks (cargo test) share Sondar's folder and its pill, so they run one after the other.
+[env]
+RUST_TEST_THREADS = "1"

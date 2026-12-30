@@ -19,8 +19,10 @@ use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{HandshakeError, Message, WebSocket};
 use windows_sys::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
 
+use crate::audio::Mic;
 use crate::tape::{Tape, BYTES_PER_SECOND};
 use crate::util::log;
+use crate::Event;
 
 type Secure = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
@@ -29,6 +31,11 @@ type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 const PLACES: [&str; 2] = ["api.deepgram.com", "api.eu.deepgram.com"];
 /// No sign of life for this long: the link is dead, even if Windows has not noticed.
 const SILENT: Duration = Duration::from_secs(8);
+/// Silent for this long: is there any internet at all? And no answer to that either until SILENT: there is none.
+const DOUBT: Duration = Duration::from_secs(3);
+/// The internet is gone for longer than this: then you are busy with something else, and the microphone must not come on
+/// by itself any more. What you have said is written as soon as that is possible.
+const PATIENCE: Duration = Duration::from_secs(300);
 /// A tenth of a second: how close to the end of the tape counts as all of it.
 const TAIL: usize = BYTES_PER_SECOND / 10;
 
@@ -63,10 +70,10 @@ impl Trouble {
         matches!(self, Trouble::Offline | Trouble::Down | Trouble::Limit)
     }
 
-    /// What the pill says while you go on talking.
+    /// What the pill says about it while you speak. Without internet the recording has paused, otherwise it goes on.
     pub fn while_recording(self) -> &'static str {
         match self {
-            Trouble::Offline => "Offline, still recording",
+            Trouble::Offline => crate::pill::WAITS,
             Trouble::Key => "Key refused, still recording",
             Trouble::Credit => "Credit used up, still recording",
             _ => "Deepgram isn't answering, still recording",
@@ -137,6 +144,9 @@ fn find_near() -> bool {
 /// The first address that answers. A server has several, of the old and the new kind (IPv4, IPv6), and on some networks
 /// one kind leads nowhere: the next is tried after a quarter of a second instead of after the first has given up.
 fn reach(host: &str) -> Option<TcpStream> {
+    if pretend_offline() {
+        return None;
+    }
     let all: Vec<SocketAddr> = (host, 443).to_socket_addrs().ok()?.collect();
     let first_kind = all.first()?.is_ipv6();
     let (a, b): (Vec<_>, Vec<_>) = all.into_iter().partition(|x| x.is_ipv6() == first_kind);
@@ -200,11 +210,21 @@ fn begin(line: Secure, host: &str, key: &str, lang: &str) -> Result<Ws, Trouble>
     }
 }
 
-/// For tests: SONDAR_TEST_OFFLINE=<seconds>, no internet for that long after the start.
+/// Is there a way to Deepgram at all? A secure line is opened and closed again, and nothing is sent. (A plain knock would
+/// not do: in a hotel or on a train the network itself answers for everybody until you have signed in.)
+pub fn reachable() -> bool {
+    !pretend_offline() && PLACES.iter().any(|host| secure(host).is_ok())
+}
+
+/// For tests: SONDAR_TEST_OFFLINE=<seconds>, no internet for that long after the start; or "4-20", from then till then.
 fn pretend_offline() -> bool {
-    static T: OnceLock<(Instant, f32)> = OnceLock::new();
-    let (t0, secs) = T.get_or_init(|| (Instant::now(), std::env::var("SONDAR_TEST_OFFLINE").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0)));
-    t0.elapsed().as_secs_f32() < *secs
+    static T: OnceLock<(Instant, [f32; 2])> = OnceLock::new();
+    let (t0, [from, till]) = T.get_or_init(|| {
+        let what = std::env::var("SONDAR_TEST_OFFLINE").unwrap_or_default();
+        let (from, till) = what.split_once('-').unwrap_or(("0", &what));
+        (Instant::now(), [from, till].map(|s| s.parse().unwrap_or(0.0)))
+    });
+    (*from..*till).contains(&t0.elapsed().as_secs_f32())
 }
 
 /// A secure line opened ahead of time. Nothing is sent on it until you press.
@@ -325,6 +345,14 @@ fn my_voice_only() -> bool {
     crate::util::load_json("settings.json")["my_voice_only"].as_bool().unwrap_or(true)
 }
 
+/// Asks on the side whether anything can be reached. The answer comes into the number: 1 yes, 2 no.
+fn look_around() -> Arc<AtomicU8> {
+    let found = Arc::new(AtomicU8::new(0));
+    let tell = found.clone();
+    std::thread::spawn(move || tell.store(if reach(place(0)).is_some() { 1 } else { 2 }, Ordering::SeqCst));
+    found
+}
+
 // ------------------------------------------------------------------ one dictation's link
 
 enum Wire {
@@ -387,6 +415,12 @@ struct Link {
     /// how many links it took
     links: u32,
     fails: u32,
+    /// the internet is gone, and the recording has paused
+    lost: bool,
+    /// Deepgram has gone silent: is there any internet?
+    doubt: Option<Arc<AtomicU8>>,
+    /// there is none
+    gone: bool,
     alive: Instant,
     pinged: Instant,
     /// the socket takes no more for now
@@ -421,6 +455,9 @@ impl Link {
             guess: String::new(),
             links: 0,
             fails: 0,
+            lost: false,
+            doubt: None,
+            gone: false,
             alive: now,
             pinged: now,
             full: false,
@@ -448,12 +485,29 @@ impl Link {
 
     fn broke(&mut self, (t, why): Broken) {
         self.fails += 1;
-        log(&format!("live link: {why} at {:.1} s of sound ({t:?}); still recording", self.sent as f32 / BYTES_PER_SECOND as f32));
-        crate::pill::trouble(self.turn, Some(t.while_recording()));
+        let (was, gone) = (self.lost, std::mem::take(&mut self.gone));
+        // a new try comes first, at once: if that works you never notice
+        self.lost = match t {
+            Trouble::Offline => was || gone || self.fails > 1,
+            Trouble::Down => was, // the way out is only half back
+            _ => false,
+        };
+        if !(was && self.lost) {
+            let now = if self.lost { "the recording pauses" } else { "still recording" };
+            log(&format!("live link: {why} at {:.1} s of sound ({t:?}); {now}", self.sent as f32 / BYTES_PER_SECOND as f32));
+        }
+        if self.lost || t != Trouble::Offline {
+            crate::pill::trouble(self.turn, Some(if self.lost { crate::pill::WAITS } else { t.while_recording() }));
+        }
         self.guess.clear();
         self.wire = if t.passes() || (t == Trouble::Refused && self.fails < 3) {
-            // at once the first time, then every 1, 2, 4, 5, 5 ... seconds
-            let wait = if self.fails == 1 && self.links > 0 { 0 } else { (500u64 << self.fails.min(4)).min(5000) };
+            // at once the first time, then every 1, 2, 4, 5, 5 ... seconds; every second while you wait for it
+            let wait = match self.fails {
+                _ if self.lost => 1000,
+                1 if self.links > 0 => 0,
+                1 if t == Trouble::Offline => 300,
+                n => (500u64 << n.min(4)).min(5000),
+            };
             Wire::Down(Instant::now() + Duration::from_millis(wait))
         } else {
             Wire::GaveUp
@@ -474,7 +528,10 @@ impl Link {
                     (self.full, self.closed, self.heard, self.alive) = (false, false, None, Instant::now());
                     self.lead = (self.links > 1).then_some(0);
                     self.wire = Wire::Up(Box::new(ws));
-                    crate::pill::trouble(self.turn, None);
+                    if self.over || !self.lost {
+                        self.lost = false;
+                        crate::pill::trouble(self.turn, None);
+                    } // else the microphone comes first, see `listen`
                 }
                 Ok(Err(t)) => self.broke((t, "no connection".into())),
                 Err(TryRecvError::Empty) => {}
@@ -492,6 +549,9 @@ impl Link {
 
     fn send(&mut self, tape: &mut Tape) -> Result<(), Broken> {
         let Wire::Up(ws) = &mut self.wire else { return Ok(()) };
+        if pretend_offline() {
+            return Ok(());
+        }
         if self.cut.is_some_and(|s| self.sent as f32 >= s * BYTES_PER_SECOND as f32) {
             self.cut = None;
             return Err((Trouble::Offline, "cut for a test".into()));
@@ -524,6 +584,9 @@ impl Link {
     fn read(&mut self) -> Result<(), Broken> {
         loop {
             let Wire::Up(ws) = &mut self.wire else { return Ok(()) };
+            if pretend_offline() {
+                break;
+            }
             match ws.read() {
                 Ok(Message::Text(t)) => {
                     self.alive = Instant::now();
@@ -542,8 +605,14 @@ impl Link {
             }
         }
         let quiet = self.alive.elapsed();
-        if quiet > SILENT {
-            return Err((Trouble::Offline, "no answer".into()));
+        if quiet > DOUBT {
+            let found = self.doubt.get_or_insert_with(look_around).load(Ordering::SeqCst);
+            self.gone = found == 2 || (found == 0 && quiet > SILENT);
+            if self.gone || quiet > SILENT {
+                return Err((Trouble::Offline, "no answer".into()));
+            }
+        } else {
+            self.doubt = None;
         }
         if quiet > Duration::from_secs(2) && self.pinged.elapsed() > Duration::from_secs(2) {
             self.pinged = Instant::now();
@@ -668,14 +737,54 @@ pub struct Heard {
     pub first_ms: Option<u128>,
 }
 
+/// You touch no key while you speak: the screen must not go dark and lock on you. (It ends with this thread.)
+fn stay_awake(yes: bool) {
+    let what = if yes { ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED } else { 0 };
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | what) };
+}
+
 /// Records and listens until you finish. `turn`: the pill's number for this recording. None: nothing to write (cancelled,
 /// or a tap by mistake).
-pub fn listen(key: &str, mut tape: Tape, sound: Receiver<Vec<u8>>, ctl: &Ctl, turn: u64, t0: Instant, ended: impl Fn(Ended)) -> Option<Heard> {
-    // you touch no key while you speak: the screen must not go dark and lock on you (it ends with this thread)
-    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) };
+///
+/// When the internet goes, it beeps and pauses, with the microphone off: what you have said until then is on the tape. When
+/// it is back, the microphone comes on again and you go on, in the same recording.
+pub fn listen(key: &str, mut tape: Tape, mut sound: Receiver<Vec<u8>>, ctl: &Ctl, turn: u64, t0: Instant, tell: impl Fn(Event)) -> Option<Heard> {
+    let ended = |why| tell(Event::Ended(turn, why));
+    stay_awake(true);
     let mut link = Link::new(key, tape.lang, turn, t0);
     let mut last_sound = Instant::now();
+    let mut paused: Option<Instant> = None;
+    // the microphone that was switched on after a pause, and when; the first one belongs to main.rs
+    let mut mic: Option<Mic> = None;
+    let mut back: Option<Instant> = None;
     while ctl.get() == 0 {
+        if let Some(since) = paused {
+            if link.lost && !matches!(link.wire, Wire::Up(_)) {
+                if since.elapsed() > PATIENCE {
+                    ended(Ended::Quiet);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+                link.work(&mut tape);
+                continue;
+            }
+            let (tx, rx) = channel();
+            match Mic::resume(tx) {
+                Ok(on) => (mic, sound) = (Some(on), rx),
+                Err(why) => {
+                    log(&format!("the microphone did not come on again: {why:?}"));
+                    ended(Ended::MicLost);
+                    break;
+                }
+            }
+            log(&format!("the internet is back after {:.1} s, going on", since.elapsed().as_secs_f32()));
+            stay_awake(true);
+            (link.lost, paused, last_sound, link.words_at) = (false, None, Instant::now(), Instant::now());
+            if let Wire::Up(_) = link.wire {
+                crate::pill::trouble(turn, Some(crate::pill::BACK));
+                back = Some(Instant::now());
+            }
+        }
         match sound.recv_timeout(Duration::from_millis(20)) {
             Ok(piece) => {
                 tape.push(&piece);
@@ -693,6 +802,25 @@ pub fn listen(key: &str, mut tape: Tape, sound: Receiver<Vec<u8>>, ctl: &Ctl, tu
             }
         }
         link.work(&mut tape);
+        if link.lost {
+            while let Ok(piece) = sound.try_recv() {
+                tape.push(&piece); // up to the beep everything counts
+            }
+            tell(Event::Paused(turn));
+            if mic.take().is_some() {
+                crate::audio::LEVEL.store(0, Ordering::Relaxed);
+            }
+            crate::util::sound("error");
+            stay_awake(false);
+            (paused, back) = (Some(Instant::now()), None);
+            continue;
+        }
+        if back.is_some_and(|t| t.elapsed() > Duration::from_millis(1200)) {
+            back = None;
+            if let Wire::Up(_) = link.wire {
+                crate::pill::trouble(turn, None);
+            }
+        }
         if !matches!(link.wire, Wire::Up(_)) && crate::audio::LEVEL.load(Ordering::Relaxed) > 1500 {
             link.words_at = Instant::now(); // no link to tell words from noise: any sound counts as you talking
         }
@@ -704,6 +832,9 @@ pub fn listen(key: &str, mut tape: Tape, sound: Receiver<Vec<u8>>, ctl: &Ctl, tu
             ended(Ended::TooLong);
             break;
         }
+    }
+    if mic.take().is_some() {
+        crate::audio::LEVEL.store(0, Ordering::Relaxed);
     }
     if ctl.get() == CANCEL {
         cancelled(tape, &link);
@@ -719,6 +850,10 @@ pub fn listen(key: &str, mut tape: Tape, sound: Receiver<Vec<u8>>, ctl: &Ctl, tu
         return None;
     }
     link.over = true;
+    if let (true, Wire::Up(_)) = (link.lost, &link.wire) {
+        link.lost = false; // it came back in the moment you stopped
+        crate::pill::trouble(turn, None);
+    }
     let left = (tape.len() - link.sent.min(tape.len())) / BYTES_PER_SECOND;
     let until = Instant::now() + Duration::from_millis(6000 + left as u64 * 50);
     let mut asked = false;
@@ -751,20 +886,18 @@ pub fn listen(key: &str, mut tape: Tape, sound: Receiver<Vec<u8>>, ctl: &Ctl, tu
 /// Esc, or the keys turned out to be another program's shortcut. Both happen by mistake too (Esc also stops other
 /// programs), so what was heard stays in History, and a longer recording made without internet is kept.
 fn cancelled(tape: Tape, link: &Link) {
-    let said = format!("{} {}", join(&link.parts, link.voice()).text, link.guess);
-    let kept = if said.split_whitespace().count() >= 3 {
-        crate::history::remember(&crate::polish::roman(said.trim()), "", "cancelled");
+    let said = crate::polish::roman(format!("{} {}", join(&link.parts, None).text, link.guess).trim());
+    if said.split_whitespace().count() >= 3 {
+        log("cancelled, the words are in History");
+        crate::history::remember(&said, "", "cancelled");
         tape.discard();
-        "kept in History"
+        crate::pill::report(crate::messages::cancelled(said));
     } else if link.links == 0 && tape.seconds() > 5.0 && tape.peak > 1500 {
-        if tape.keep() { "the recording is kept" } else { "" }
+        log("cancelled without internet");
+        tape.keep(); // it goes out later, and then the pill offers its words
     } else {
+        log("cancelled");
         tape.discard();
-        ""
-    };
-    log(&format!("cancelled{}{kept}", if kept.is_empty() { "" } else { ", " }));
-    if !kept.is_empty() {
-        crate::pill::report(crate::messages::cancelled(kept)); // the pill already says "Cancelled"
     }
 }
 
@@ -781,6 +914,24 @@ pub fn transcribe(key: &str, tape: &mut Tape) -> Result<Words, Trouble> {
     Err(why)
 }
 
+/// The secure line of `whole`. A server that says nothing while it is being set up is given up after eight seconds; the
+/// long patience is only for a recording that is on its way.
+struct Quick(Arc<rustls::ClientConfig>);
+
+impl ureq::TlsConnector for Quick {
+    fn connect(&self, name: &str, line: Box<dyn ureq::ReadWrite>) -> Result<Box<dyn ureq::ReadWrite>, ureq::Error> {
+        let patience = line.socket().and_then(|s| s.read_timeout().ok()).flatten();
+        if let Some(s) = line.socket() {
+            let _ = s.set_read_timeout(Some(Duration::from_secs(8)));
+        }
+        let line = self.0.connect(name, line)?;
+        if let Some(s) = line.socket() {
+            let _ = s.set_read_timeout(patience);
+        }
+        Ok(line)
+    }
+}
+
 fn whole(host: &str, key: &str, tape: &mut Tape) -> Result<Words, Trouble> {
     if pretend_offline() {
         return Err(Trouble::Offline);
@@ -789,7 +940,7 @@ fn whole(host: &str, key: &str, tape: &mut Tape) -> Result<Words, Trouble> {
     let (size, body) = tape.wav().map_err(|_| Trouble::Refused)?;
     // no limit on the whole: an hour of sound over a slow line takes what it takes, only a standstill ends it
     let web = ureq::AgentBuilder::new()
-        .tls_config(tls())
+        .tls_connector(Arc::new(Quick(tls())))
         .timeout_connect(Duration::from_secs(8))
         .timeout_write(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(30 + secs / 10))
@@ -850,6 +1001,33 @@ pub fn keep_warm() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One broken link is nobody's business, the next try comes at once. Only when that finds no internet does the
+    /// recording pause, and it stays paused until a link is up, or it is clear that the internet is not the trouble.
+    #[test]
+    fn it_pauses_only_when_the_internet_is_really_gone() {
+        let link = || Link::new("", "en", 0, Instant::now());
+        let no = |t: Trouble| (t, "for a test".to_string());
+        let mut l = link();
+        l.links = 1;
+        l.broke(no(Trouble::Offline));
+        assert!(!l.lost && matches!(l.wire, Wire::Down(at) if at <= Instant::now()));
+        l.broke(no(Trouble::Offline));
+        assert!(l.lost);
+        l.broke(no(Trouble::Down)); // a hotel's network answers for everybody until you have signed in
+        assert!(l.lost && matches!(l.wire, Wire::Down(at) if at <= Instant::now() + Duration::from_secs(1)));
+        l.broke(no(Trouble::Key));
+        assert!(!l.lost && matches!(l.wire, Wire::GaveUp));
+        let mut l = link();
+        l.gone = true; // Deepgram silent, and nothing else to be reached
+        l.broke(no(Trouble::Offline));
+        assert!(l.lost && !l.gone);
+        let mut l = link();
+        for _ in 0..3 {
+            l.broke(no(Trouble::Down)); // Deepgram's own trouble: you go on speaking
+        }
+        assert!(!l.lost);
+    }
 
     fn said(words: &[(&str, i64)]) -> Vec<Part> {
         vec![Part { text: words.iter().map(|w| w.0).collect::<Vec<_>>().join(" "), words: words.iter().map(|(w, s)| (w.to_string(), *s)).collect() }]

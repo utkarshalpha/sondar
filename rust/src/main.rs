@@ -45,6 +45,8 @@ pub enum Event {
     Close,
     /// this recording stopped by itself
     Ended(u64, deepgram::Ended),
+    /// the internet is gone, so this recording has paused: its microphone goes off (deepgram.rs switches it on again)
+    Paused(u64),
     /// the PC is locked or going to sleep
     Away,
     Quit,
@@ -54,7 +56,8 @@ struct Session {
     /// the pill's number for it
     turn: u64,
     ctl: Arc<Ctl>,
-    mic: audio::Mic,
+    /// none once the recording has paused
+    mic: Option<audio::Mic>,
     heard: thread::JoinHandle<Option<Heard>>,
     style: Option<String>,
 }
@@ -146,8 +149,12 @@ fn run(events: Receiver<Event>, tx: Sender<Event>) {
             (Event::Cancel, Some(s)) => {
                 util::sound("cancel");
                 s.ctl.set(CANCEL);
-                messages::cancelled("").show();
+                pill::undo(); // had you said something, the pill offers it in a moment
                 microphone_off(s.mic);
+            }
+            (Event::Paused(turn), Some(mut s)) if s.turn == turn => {
+                microphone_off(s.mic.take());
+                session = Some(s);
             }
             (Event::Ended(turn, why), Some(s)) if s.turn == turn => stopped(s, why, &writer),
             (Event::Away, Some(s)) => stopped(s, deepgram::Ended::Away, &writer),
@@ -160,6 +167,7 @@ fn run(events: Receiver<Event>, tx: Sender<Event>) {
                     s.ctl.set(CANCEL);
                     let _ = s.heard.join();
                 }
+                writer::give_up(); // it does not wait for the internet any more: the recordings are kept
                 let until = Instant::now() + Duration::from_secs(10);
                 while writer::pending() > 0 && Instant::now() < until {
                     thread::sleep(Duration::from_millis(50));
@@ -192,26 +200,21 @@ fn begin(styled: bool, tx: &Sender<Event>) -> Result<Session, pill::Msg> {
     let (sound_tx, sound) = mpsc::channel::<Vec<u8>>();
     let mic = audio::Mic::start(sound_tx).map_err(|e| {
         log(&format!("could not start: {e:?}"));
-        match e {
-            audio::NoMic::Missing => messages::no_microphone(),
-            audio::NoMic::Blocked => messages::microphone_blocked(),
-            audio::NoMic::Busy => messages::microphone_busy(),
-            audio::NoMic::Other(_) => messages::microphone_failed(),
-        }
+        messages::no_sound(&e)
     })?;
     // the link opens while the microphone already records: nothing said in the first second is lost
     let ctl = Arc::new(Ctl::default());
     let heard = {
         let (ctl, style, tx) = (ctl.clone(), style.clone(), tx.clone());
         thread::spawn(move || {
-            let ended = |why| {
-                let _ = tx.send(Event::Ended(turn, why));
+            let tell = |e| {
+                let _ = tx.send(e);
             };
-            deepgram::listen(&key, tape::Tape::new(lang, style), sound, &ctl, turn, started, ended)
+            deepgram::listen(&key, tape::Tape::new(lang, style), sound, &ctl, turn, started, tell)
         })
     };
     log(&format!("listening ({lang}{})", if styled { ", style" } else { "" }));
-    Ok(Session { turn, ctl, mic, heard, style })
+    Ok(Session { turn, ctl, mic: Some(mic), heard, style })
 }
 
 fn finish(s: Session, to: To, writer: &Writer) {
@@ -222,7 +225,7 @@ fn finish(s: Session, to: To, writer: &Writer) {
     microphone_off(s.mic);
 }
 
-fn microphone_off(mic: audio::Mic) {
+fn microphone_off(mic: Option<audio::Mic>) {
     drop(mic);
     audio::LEVEL.store(0, Ordering::Relaxed);
 }
@@ -238,7 +241,8 @@ fn lang() -> &'static str {
 
 /// `--test <wav> [--style]`: the clip takes the microphone's place and goes the whole way a dictation goes, at speaking
 /// speed; the text and what the pill says end up in native-test-out.txt. `--test saved`: sends the recordings that wait.
-/// SONDAR_TEST_DO="away 5" (or style, undo, cancel): that happens after so many seconds.
+/// SONDAR_TEST_DO="away 5" (or style, undo, cancel, stop; close: the X or Esc while it waits after you have stopped; again:
+/// a second recording of four seconds): that happens after so many seconds.
 fn test(what: &str, styled: bool) {
     if std::env::var_os("SONDAR_HOME").is_none() {
         return; // a test must never touch your own settings, History and recordings
@@ -260,10 +264,18 @@ fn test(what: &str, styled: bool) {
     let _ = keys.send(Event::Start(styled));
     let what = std::env::var("SONDAR_TEST_DO").unwrap_or_default();
     if let Some((what, secs)) = what.split_once(' ') {
-        let (what, secs) = (what.to_string(), secs.parse().unwrap_or(0.0));
+        let (what, secs, out) = (what.to_string(), secs.parse().unwrap_or(0.0), out.clone());
         thread::spawn(move || {
             thread::sleep(Duration::from_secs_f32(secs));
+            log(&format!("test: {what}, the pill says {}", pill::said()));
+            if what == "again" {
+                let _ = later.send(Event::Start(false)); // you go on and say something else
+                thread::sleep(Duration::from_secs(4));
+            }
             let _ = later.send(match what.as_str() {
+                "close" => Event::Close,
+                "again" => Event::Finish(false, To::File(util::home().join("second.txt"))),
+                "stop" => Event::Finish(false, To::File(out)),
                 "away" => Event::Away,
                 "style" => Event::Style,
                 "undo" => Event::Undo,
@@ -271,7 +283,7 @@ fn test(what: &str, styled: bool) {
             });
         });
     }
-    let busy = || writer::pending() > 0 || matches!(pill::said().as_str(), "listening" | "writing");
+    let busy = || writer::pending() > 0 || pill::offline() || matches!(pill::said().as_str(), "listening" | "writing");
     thread::sleep(Duration::from_millis(300));
     while busy() && !audio::clip::OVER.load(Ordering::SeqCst) {
         thread::sleep(Duration::from_millis(20)); // you are speaking

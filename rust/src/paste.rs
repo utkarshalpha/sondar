@@ -104,14 +104,15 @@ pub struct Target(isize);
 
 pub enum Put {
     Pasted,
-    Copied(Why),
+    /// there was nowhere to paste: your words are on the clipboard
+    Copied,
     /// not even the clipboard took it
     Failed,
 }
 
-/// Why it was only copied.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Why {
+/// Why it was only copied, for the log.
+#[derive(Debug)]
+enum Why {
     /// nowhere to type
     NoBox,
     /// the window runs as administrator: Windows lets no other program type into it
@@ -236,7 +237,7 @@ pub fn put(text: &str, t: Target) -> Put {
     };
     if let Some(why) = why {
         log(&format!("nowhere to paste ({why:?}, focus on {}): copied instead", class_of(h)));
-        return if copy(text) { Put::Copied(why) } else { Put::Failed };
+        return if copy(text) { Put::Copied } else { Put::Failed };
     }
     if !set_text(text, true) {
         return Put::Failed;

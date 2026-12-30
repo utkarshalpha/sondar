@@ -75,12 +75,17 @@ fn write(job: Job) -> Option<Msg> {
     if !h.complete || (h.words.text.is_empty() && secs > 1.5 && h.tape.peak > 1500) {
         let size = |w: &deepgram::Words| w.text.len() + w.others.len();
         log(&format!("the live words may be incomplete ({} letters for {secs:.0} s): the whole recording goes out", size(&h.words)));
-        match deepgram::transcribe(&key("deepgram"), &mut h.tape) {
+        match whole(&mut h.tape, job.stopped) {
             Ok(w) if size(&w) >= size(&h.words) => h.words = w,
             Ok(_) => {}
             Err(_) if secs < 1.0 => {
                 h.tape.discard();
                 return None;
+            }
+            Err(_) if gave_up(job.stopped) => {
+                let kept = h.tape.keep();
+                wake(false);
+                return (!kept).then(|| messages::not_sent(Trouble::Offline, false));
             }
             Err(why) => {
                 // a part of it would look like all of it: nothing is pasted, the whole text comes later
@@ -94,17 +99,15 @@ fn write(job: Job) -> Option<Msg> {
     let heard_in = job.stopped.elapsed().as_millis();
     if h.words.text.trim().is_empty() {
         log(&format!("nothing heard ({secs:.1} s, loudest {} of 32767)", h.tape.peak));
-        let silent = h.tape.peak < 1500;
         if secs < 1.0 {
             h.tape.discard();
-            return None;
+        } else {
+            h.tape.done();
         }
-        h.tape.done();
-        crate::util::sound("error");
-        return Some(match job.to {
+        return match job.to {
             To::Pill(why) => messages::ended(why, String::new()),
-            _ => messages::nothing_heard(silent),
-        });
+            _ => None, // you said nothing, so there is nothing to say about it
+        };
     }
     wake(true); // the internet is there: recordings that wait can go out
 
@@ -116,13 +119,15 @@ fn write(job: Job) -> Option<Msg> {
     let note = if others { format!("another voice left out: {}", roman(&h.words.others)) } else { String::new() };
     history::remember(&w.text, &raw, &note); // before anything else can go wrong
 
-    let pasted = || messages::pasted(w.text.split_whitespace().count(), w.how, job.style.as_deref().map(styles::label), others);
+    let again = told_already(w.how, w.text.split_whitespace().count());
+    let pasted = || Some(messages::pasted(w.how, job.style.as_deref().map(styles::label), again));
     let told = match &job.to {
-        To::Window(t) if job.stopped.elapsed() > LATE && !paste::still_there(*t) => messages::ready(w.text.clone()),
+        To::Window(_) if gave_up(job.stopped) => Some(messages::ready(w.text.clone())), // you did not want to wait for it
+        To::Window(t) if job.stopped.elapsed() > LATE && !paste::still_there(*t) => Some(messages::ready(w.text.clone())),
         To::Window(t) => match paste::put(&w.text, *t) {
             paste::Put::Pasted => pasted(),
-            paste::Put::Copied(why) => messages::copied(why),
-            paste::Put::Failed => messages::copy_failed(),
+            paste::Put::Copied => Some(messages::on_clipboard()),
+            paste::Put::Failed => Some(messages::copy_failed()),
         },
         To::Pill(why) => messages::ended(*why, w.text.clone()),
         To::File(p) => {
@@ -142,7 +147,74 @@ fn write(job: Job) -> Option<Msg> {
         memory_mb()
     ));
     h.tape.done();
-    Some(told)
+    told
+}
+
+/// The whole recording in one go. Without internet it waits, with the pill open, and goes on by itself as soon as the
+/// internet is back. Only Esc or the pill's X ends that.
+fn whole(tape: &mut Tape, stopped: Instant) -> Result<deepgram::Words, Trouble> {
+    let told = pill::offline(); // it was gone while you spoke: there was a beep, and the pill has said so
+    let (mut offline, mut first) = (told, true);
+    loop {
+        if offline && tape.seconds() >= 1.0 {
+            wait_for_internet(stopped, std::mem::take(&mut first), told)?;
+        }
+        match deepgram::transcribe(&key("deepgram"), tape) {
+            // cut off half way it looks like a server that does not answer
+            Err(why) if tape.seconds() >= 1.0 && (why == Trouble::Offline || (why == Trouble::Down && !deepgram::reachable())) => offline = true,
+            done => return done,
+        }
+    }
+}
+
+/// Err: you have closed the pill.
+fn wait_for_internet(stopped: Instant, first: bool, told: bool) -> Result<(), Trouble> {
+    pill::waiting(true);
+    if first {
+        log("no internet: the pill stays open and waits for it");
+        if !told {
+            crate::util::sound("error");
+        }
+    } else {
+        thread::sleep(Duration::from_secs(1)); // it came and went
+    }
+    let since = Instant::now();
+    let left = loop {
+        if gave_up(stopped) {
+            break true;
+        }
+        if deepgram::reachable() {
+            break false;
+        }
+        thread::sleep(Duration::from_secs(if since.elapsed().as_secs() < 60 { 1 } else { 4 }));
+    };
+    pill::waiting(false);
+    log(&format!("{} after {:.0} s", if left { "the pill was closed" } else { "the internet is back" }, since.elapsed().as_secs_f32()));
+    if left { Err(Trouble::Offline) } else { Ok(()) }
+}
+
+/// When you closed the pill while it waited: that goes for everything you had said until then.
+static GAVE_UP: Mutex<Option<Instant>> = Mutex::new(None);
+
+pub fn give_up() {
+    *GAVE_UP.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+}
+
+fn gave_up(stopped: Instant) -> bool {
+    GAVE_UP.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|at| at >= stopped)
+}
+
+/// The clean-up can be out for the rest of the day, when its limit is used up: the pill gives the reason once, until it
+/// has worked again. A word or two often do not go to it, so they prove nothing.
+fn told_already(how: polish::How, words: usize) -> bool {
+    static LAST: Mutex<Option<polish::Why>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let now = match how {
+        polish::How::Failed(why) => Some(why),
+        _ if words > 2 => None,
+        _ => return false,
+    };
+    std::mem::replace(&mut *last, now) == now && now.is_some()
 }
 
 // ------------------------------------------------------------------ recordings kept from before

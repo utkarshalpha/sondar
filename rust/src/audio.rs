@@ -84,8 +84,20 @@ pub struct Mic {
 impl Mic {
     pub fn start(tx: Sender<Vec<u8>>) -> Result<Mic, NoMic> {
         if let Some(clip) = clip::chosen() {
-            return clip::play(clip, tx);
+            return clip::play(clip, tx, 0);
         }
+        Mic::open(tx)
+    }
+
+    /// On again after a pause, in the same recording.
+    pub fn resume(tx: Sender<Vec<u8>>) -> Result<Mic, NoMic> {
+        match clip::chosen() {
+            Some(clip) => clip::play(clip, tx, clip::AT.load(Ordering::SeqCst)), // you go on where you had stopped
+            None => Mic::open(tx),
+        }
+    }
+
+    fn open(tx: Sender<Vec<u8>>) -> Result<Mic, NoMic> {
         let dev = cpal::default_host().default_input_device().ok_or(NoMic::Missing)?;
         let cfg = dev.default_input_config().map_err(|e| why(e.to_string()))?;
         crate::util::log(&format!("mic: {} Hz, {} ch, {:?}", cfg.sample_rate().0, cfg.channels(), cfg.sample_format()));
@@ -138,12 +150,14 @@ where
 /// SONDAR_TEST_MIC=<file>, SONDAR_TEST_UNPLUG=<seconds>: the microphone is pulled out at that point.
 pub mod clip {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     /// the clip has been spoken to its end
     pub static OVER: AtomicBool = AtomicBool::new(false);
+    /// how much of it has been spoken, in hundredths of a second
+    pub static AT: AtomicUsize = AtomicUsize::new(0);
 
     pub fn chosen() -> Option<String> {
         std::env::var("SONDAR_TEST_MIC").ok()
@@ -167,7 +181,7 @@ pub mod clip {
         }
     }
 
-    pub fn play(path: String, tx: Sender<Vec<u8>>) -> Result<Mic, NoMic> {
+    pub fn play(path: String, tx: Sender<Vec<u8>>, from: usize) -> Result<Mic, NoMic> {
         let (rate, sound) = read(&path).ok_or(NoMic::Missing)?;
         let off = Arc::new(AtomicBool::new(false));
         let stop = off.clone();
@@ -176,7 +190,8 @@ pub mod clip {
         std::thread::spawn(move || {
             let mut send = sender(rate, tx);
             let (t0, step) = (Instant::now(), (rate / 100.0) as usize);
-            for i in 0.. {
+            for i in from.. {
+                AT.store(i, Ordering::SeqCst);
                 if stop.load(Ordering::SeqCst) || i as f32 / 100.0 >= unplug {
                     return;
                 }
@@ -184,7 +199,7 @@ pub mod clip {
                     OVER.store(true, Ordering::SeqCst);
                 }
                 send(&mut (i * step..(i + 1) * step).map(|k| sound.get(k).copied().unwrap_or(0.0)));
-                std::thread::sleep((t0 + Duration::from_millis(10 * (i as u64 + 1))).saturating_duration_since(Instant::now()));
+                std::thread::sleep((t0 + Duration::from_millis(10 * ((i - from) as u64 + 1))).saturating_duration_since(Instant::now()));
             }
         });
         Ok(Mic { _open: Box::new(Playing(off)) })

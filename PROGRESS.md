@@ -1,20 +1,22 @@
 # Sondar: road to production
 
-Updated every chat. Last update: 2026-12-30.
+Updated every chat. Last update: 2026-12-31.
 
 Sondar 2.0 is the native Windows app, written in Rust. The release page still has the old Python app (1.0.3).
 
-| # | Stage | State |
+One phase at a time: build it, test it, show it, get the yes, close it. Only then the next one.
+
+| # | Phase | State |
 |---|-------|-------|
-| 1 | Shortcut, microphone, live words, clean-up, paste | done |
-| 2 | Never lose a word (internet drop, crash, locked PC, microphone pulled out) | done |
-| 3 | The pill: same room at both ends, clear messages, no shadow | done |
-| 4 | First words sooner | done: about 0.7 s after you start talking, it was 1.7 s |
-| 5 | Settings window: every text true, language, keyboard, screen scaling | now |
-| 6 | Setup that asks first, and removes itself cleanly | next |
-| 7 | Licence notices, privacy policy, code signing files | next |
-| 8 | README for the new app | next |
-| 9 | Release 2.0 | waits for a yes |
+| 0 | The engine: shortcut, live words, clean-up, paste, never lose a word, first words sooner | done |
+| 1 | The pill: same room at both ends, short messages, waits when the internet drops | done |
+| 2 | The window: Home and History | now |
+| 3 | The window: Styles and Dictionary | next |
+| 4 | The window: Settings and Usage | next |
+| 5 | Setup that asks first, and removes itself cleanly | next |
+| 6 | README, privacy policy, licence notices, code signing files | next |
+| 7 | Film | next |
+| 8 | Full test, then release 2.0 | waits for a yes |
 
 ## Before the release
 
@@ -150,3 +152,12 @@ exe              about 7.3 MB
 - A clean-up model that has reached its free limit is not asked again until the limit is over, so the paste comes sooner.
 - Pill: the last letter of long lines was cut in half ("can" read as "car"). Letters are now measured on the same kind of surface they are drawn on; a new check draws six long lines at seven screen scales and compares.
 - 25 automatic checks and 23 break-it cases pass on the installed build.
+
+## 2026-12-31
+- When the internet drops while you speak: two low taps, the microphone pauses, and the pill stays open with "No internet waiting". When it is back the pill says "Reconnected" for a second, the microphone is on again, and you go on in the same recording. Before, it said "still recording" in small letters and you went on talking.
+- One broken connection is no reason to stop: the next try comes at once, and only when that finds no internet does the recording pause. Starting without internet works the same way.
+- What you said before the taps is kept, and written together with the rest. If you finish while it waits, the pill stays open and pastes by itself. Esc while you speak cancels; the X after you have finished only closes the pill, and the recording goes out later.
+- After five minutes without internet the microphone does not come on again by itself. What you had said waits in the pill, with Copy.
+- The pill says less: "Pasted" without a word count, "Copied to clipboard", "Cancelled" with Copy, and nothing at all when you said nothing.
+- Tested with 11 internet cases: normal, cut in the middle, a short drop, cut twice, gone from the start, finished or cancelled while it waits, the pill closed while it waits, gone for more than five minutes. No word was lost in any of them.
+- The project's own 28 checks (`cargo test`) run one after the other now: some of them share a folder, and side by side they got in each other's way.

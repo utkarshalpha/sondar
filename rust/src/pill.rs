@@ -27,6 +27,8 @@ pub enum Act {
     SoundSettings,
     Copy(String),
     Close,
+    /// do not wait for the internet, see `leave`
+    Leave,
 }
 
 #[derive(Clone)]
@@ -97,6 +99,8 @@ struct Shared {
     live: String,
     /// the link is down: why, in a few words
     trouble: Option<&'static str>,
+    /// what you have said cannot go out: there is no internet, and Sondar waits for it
+    waiting: bool,
     /// counts the recordings: a late word of the last one must never show up in the next
     turn: u64,
     /// messages that wait until you have finished speaking, or are back
@@ -107,7 +111,31 @@ struct Shared {
     serial: u64,
 }
 
+/// Beside "No internet". The recording has paused, or you have stopped and it cannot be written yet. The pill stays open
+/// and goes on by itself when the internet is back.
+pub const WAITS: &str = "waiting";
+/// It is back: the microphone is on again and you can go on.
+pub const BACK: &str = "Reconnected";
+
 impl Shared {
+    /// What is wrong, if the pill shows it. After you have stopped only the internet matters: nothing can be written then.
+    fn wrong(&self) -> Option<&'static str> {
+        match self.state {
+            State::Writing { .. } => (self.waiting || self.trouble == Some(WAITS)).then_some(WAITS),
+            _ => self.trouble,
+        }
+    }
+
+    /// Esc closes a message with an X, and ends the wait for the internet. (While you record, Esc cancels: hook.rs.)
+    fn for_esc(&self) {
+        let yes = match &self.state {
+            State::Say(m) => m.closable(),
+            State::Writing { .. } => self.wrong().is_some(),
+            _ => false,
+        };
+        MESSAGE.store(yes, Ordering::SeqCst);
+    }
+
     /// Hidden means: the next message that waits, if there is one.
     fn set(&mut self, s: State) {
         self.state = match s {
@@ -120,7 +148,7 @@ impl Shared {
         };
         self.since = Instant::now();
         self.serial += 1;
-        MESSAGE.store(matches!(&self.state, State::Say(m) if m.closable()), Ordering::SeqCst);
+        self.for_esc();
     }
 }
 
@@ -128,13 +156,13 @@ static SHARED: Mutex<Option<Shared>> = Mutex::new(None);
 static HWND_PILL: AtomicIsize = AtomicIsize::new(0);
 /// Settings > Show words in the pill. Off: only the bars while you speak, "Writing" after.
 static WORDS: AtomicBool = AtomicBool::new(true);
-/// A message with an X is up: Esc closes it.
+/// Something with an X is up: Esc closes it.
 static MESSAGE: AtomicBool = AtomicBool::new(false);
 const WM_PILL: u32 = WM_APP + 10;
 
 fn with<R>(f: impl FnOnce(&mut Shared) -> R) -> R {
     let mut g = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    let s = g.get_or_insert_with(|| Shared { state: State::Hidden, live: String::new(), trouble: None, turn: 0, next: Vec::new(), away: false, since: Instant::now(), serial: 0 });
+    let s = g.get_or_insert_with(|| Shared { state: State::Hidden, live: String::new(), trouble: None, waiting: false, turn: 0, next: Vec::new(), away: false, since: Instant::now(), serial: 0 });
     f(s)
 }
 
@@ -192,7 +220,40 @@ pub fn away(yes: bool) {
 
 /// The live link is down (why, in a few words) or back: the pill says so, recording goes on either way.
 pub fn trouble(turn: u64, why: Option<&'static str>) {
-    with(|sh| if sh.turn == turn { sh.trouble = why });
+    with(|sh| {
+        if sh.turn == turn {
+            sh.trouble = why;
+            sh.for_esc();
+        }
+    });
+}
+
+/// There is no internet, and what you have said waits for it (true), or it does not wait any longer.
+pub fn waiting(yes: bool) {
+    with(|sh| {
+        sh.waiting = yes;
+        if !yes && !matches!(sh.state, State::Listening { .. }) {
+            sh.trouble = None;
+        }
+        sh.for_esc();
+    });
+}
+
+/// Does the pill say that it waits for the internet?
+pub fn offline() -> bool {
+    with(|sh| matches!(sh.state, State::Listening { .. } | State::Writing { .. }) && sh.wrong() == Some(WAITS))
+}
+
+/// The X while it waits. In the middle of a recording it is the same as Esc: cancelled. After you have stopped the pill
+/// closes, and the recording goes out later by itself.
+pub fn leave() {
+    if with(|sh| matches!(sh.state, State::Listening { .. })) {
+        crate::hook::idle();
+        return crate::hook::send(crate::Event::Cancel);
+    }
+    crate::writer::give_up();
+    waiting(false);
+    show(State::Hidden);
 }
 
 /// What became of something you said. While you are speaking again, or the next one is still being written, a plain
@@ -222,6 +283,7 @@ pub fn said() -> String {
     with(|sh| {
         let now = match &sh.state {
             State::Hidden => "hidden".to_string(),
+            State::Listening { .. } | State::Writing { .. } if sh.wrong() == Some(WAITS) => format!("No internet | {WAITS}"),
             State::Listening { .. } => "listening".into(),
             State::Writing { .. } => "writing".into(),
             State::Say(m) => m.line(),
@@ -236,7 +298,9 @@ pub fn message_open() -> bool {
 }
 
 pub fn close_message() {
-    if message_open() {
+    if offline() {
+        leave();
+    } else if message_open() {
         show(State::Hidden);
     }
 }
@@ -480,6 +544,8 @@ enum It {
     Button(&'static str, Act),
     /// the X, with a ring that shows how much time is left (1 to 0)
     Close(f32),
+    /// the X, with a piece of the ring going round: nobody knows how long it takes
+    Wait,
     Gap(f32),
 }
 
@@ -495,10 +561,13 @@ fn row(state: &State, live: &str, trouble: Option<&str>, age: f32) -> Vec<It> {
     };
     match state {
         State::Hidden => {}
+        State::Listening { .. } | State::Writing { .. } if trouble == Some(WAITS) => {
+            v.extend([It::Dot, It::Gap(8.0), text("No internet", INK), It::Gap(6.0), text(WAITS, DIM), It::Gap(10.0), It::Wait]);
+        }
         State::Listening { style } => {
             v.push(It::Bars { on: true });
             if let Some(why) = trouble {
-                v.extend([It::Gap(9.0), text(why, DIM)]);
+                v.extend([It::Gap(9.0), text(why, if why == BACK { INK } else { DIM })]);
             } else if !words.is_empty() {
                 v.extend([It::Gap(9.0), It::Words { s: words.into(), shine: false }]);
             }
@@ -559,7 +628,7 @@ fn draw(state: &State, live: &str, trouble: Option<&str>, age: f32, level: f32, 
             It::Words { s, .. } => f.width(s, false).min(px(WORDS_W)),
             It::Dot => px(6.0),
             It::Button(s, _) => f.width(s, true) + px(10.0) * 2.0,
-            It::Close(_) => px(22.0),
+            It::Close(_) | It::Wait => px(22.0),
             It::Gap(g) => px(*g),
         })
         .collect();
@@ -567,7 +636,7 @@ fn draw(state: &State, live: &str, trouble: Option<&str>, age: f32, level: f32, 
     // round things sit in the round end with the same room above, below and beside them
     let right = match items.last()? {
         It::Button(..) => ((h - px(24.0)) / 2.0).round(),
-        It::Close(_) => ((h - px(22.0)) / 2.0).round(),
+        It::Close(_) | It::Wait => ((h - px(22.0)) / 2.0).round(),
         _ => px(ROOM),
     };
     let w = px(ROOM) + widths.iter().sum::<f32>() + right;
@@ -619,20 +688,25 @@ fn draw(state: &State, live: &str, trouble: Option<&str>, age: f32, level: f32, 
                 c.text(f, label, true, x + px(10.0), base, (x, x + iw), |_| INK);
                 buttons.push((a, act.clone()));
             }
-            It::Close(left) => {
+            It::Close(_) | It::Wait => {
+                let (part, turn, act) = if let It::Close(left) = it { (*left, 0.0, Act::Close) } else { (0.3, t * 4.0, Act::Leave) };
+                let (sin, cos) = turn.sin_cos();
                 let (mx, r, k) = (x + iw / 2.0, iw / 2.0 - 1.5 * sc, 3.5 * sc);
                 let a = Area { x, y: cy - iw / 2.0, w: iw, h: iw };
                 // the whole end of the pill takes the click, not just the small X
                 let target = Area { x: x - px(4.0), y: 0.0, w: w - x + px(4.0), h };
                 c.paint(a, GHOST, |x, y| smooth((len(x - mx, y - cy) - r).abs() - sc));
-                if *left > 0.0 {
-                    c.paint(a, BLUE, |x, y| smooth(ring_edge(x - mx, y - cy, r, *left) - sc));
+                if part > 0.0 {
+                    c.paint(a, BLUE, |x, y| {
+                        let (x, y) = (x - mx, y - cy);
+                        smooth(ring_edge(x * cos + y * sin, y * cos - x * sin, r, part) - sc)
+                    });
                 }
                 c.paint(a, alpha(INK, if target.has(mouse) { 1.0 } else { 0.6 }), |x, y| {
                     let d = line_edge(x, y, (mx - k, cy - k), (mx + k, cy + k)).min(line_edge(x, y, (mx - k, cy + k), (mx + k, cy - k)));
                     smooth(d - 0.75 * sc)
                 });
-                buttons.push((target, Act::Close));
+                buttons.push((target, act));
             }
             It::Gap(_) => {}
         }
@@ -675,7 +749,7 @@ fn mouse_in(hwnd: HWND) -> (f32, f32) {
 
 /// Draws the current state and hands it to Windows. False when there is nothing to show.
 unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
-    let now = with(|sh| (sh.state.clone(), sh.live.clone(), sh.trouble, sh.since));
+    let now = with(|sh| (sh.state.clone(), sh.live.clone(), sh.wrong(), sh.since));
     if !matches!(now.0, State::Hidden) {
         ui.last = Some(now);
     } else if ui.vis <= 0.0 {
@@ -715,13 +789,16 @@ fn place(ui: &mut Ui) {
 }
 
 fn act(a: Act) {
+    if let Act::Leave = a {
+        return leave();
+    }
     show(State::Hidden);
     let uri = match a {
-        Act::Close => return,
+        Act::Close | Act::Leave => return,
         Act::OpenSettings => return crate::tray::open_dashboard(),
         Act::Copy(t) => {
             return match crate::paste::copy(&t) {
-                true => crate::messages::copied(crate::paste::Why::NoBox).show(),
+                true => crate::messages::copied().show(),
                 false => crate::messages::copy_failed().show(),
             }
         }
@@ -883,7 +960,8 @@ pub fn samples() -> Vec<(String, State, &'static str, Option<&'static str>)> {
         ("listening-words", on(None), long, None),
         ("listening-formal", on(style()), long, None),
         ("listening-formal-quiet", on(style()), "", None),
-        ("listening-offline", on(None), long, Some(Trouble::Offline.while_recording())),
+        ("listening-offline", on(None), long, Some(WAITS)),
+        ("listening-back", on(None), long, Some(BACK)),
         ("listening-down", on(style()), long, Some(Trouble::Down.while_recording())),
         ("listening-key", on(None), "", Some(Trouble::Key.while_recording())),
         ("listening-credit", on(None), "", Some(Trouble::Credit.while_recording())),
@@ -891,6 +969,7 @@ pub fn samples() -> Vec<(String, State, &'static str, Option<&'static str>)> {
         ("writing", State::Writing { style: None }, "", None),
         ("writing-words", State::Writing { style: None }, long, None),
         ("writing-formal", State::Writing { style: style() }, long, None),
+        ("writing-offline", State::Writing { style: style() }, long, Some(WAITS)),
     ]
     .into_iter()
     .map(|(n, s, l, o)| (n.to_string(), s, l, o))
@@ -911,6 +990,9 @@ impl Drawn {
     }
 }
 
+/// The moment on the clock for pictures and measuring: the piece of ring that goes round is at the right end.
+const MOMENT: f32 = 0.2;
+
 /// `--pill-shots <folder>`: every state at four screen scales, drawn straight into files (raw BGRA, the size is in the
 /// name), and gaps.txt with the blank at both ends of each. For checking the look and for the readme's pictures.
 pub fn shots(dir: &std::path::Path) {
@@ -919,7 +1001,7 @@ pub fn shots(dir: &std::path::Path) {
     for sc in [1.0, 1.25, 1.5, 2.0] {
         let Some(f) = Fonts::new(sc) else { continue };
         for (name, state, live, trouble) in samples() {
-            let Some(mut d) = draw(&state, live, trouble, 1.5, 0.75, 2.3, (-9.0, -9.0), &f) else { continue };
+            let Some(mut d) = draw(&state, live, trouble, 1.5, 0.75, MOMENT, (-9.0, -9.0), &f) else { continue };
             let (l, r) = d.blank();
             report += &format!("{:>3}%  {l:>3} left  {r:>3} right  {:>4} wide  {name}\n", sc * 100.0, d.body.w);
             let raw: Vec<u8> = d.c.pic.px().iter().flat_map(|p| {
@@ -944,8 +1026,8 @@ mod tests {
         for sc in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
             let f = Fonts::new(sc).unwrap();
             for (name, state, live, trouble) in samples() {
-                let mut d = draw(&state, live, trouble, 1.0, 0.75, 2.3, (-9.0, -9.0), &f).expect("a pill");
-                let round_end = matches!(row(&state, live, trouble, 1.0).last(), Some(It::Button(..) | It::Close(_)));
+                let mut d = draw(&state, live, trouble, 1.0, 0.75, MOMENT, (-9.0, -9.0), &f).expect("a pill");
+                let round_end = matches!(row(&state, live, trouble, 1.0).last(), Some(It::Button(..) | It::Close(_) | It::Wait));
                 let (l, r) = d.blank();
                 let want = if round_end { (d.body.h - (22.0 * sc).round()) / 2.0 } else { l as f32 };
                 assert!((r as f32 - want).abs() <= 1.0 + sc, "{name} at {sc}: {l} left, {r} right");
@@ -1016,6 +1098,42 @@ mod tests {
         close_message();
         close_message();
         assert_eq!((said().as_str(), message_open()), ("hidden", false));
+    }
+
+    /// No internet: the pill stays and says so, whatever happens around it, until the internet is back, or you press its X
+    /// or Esc.
+    #[test]
+    fn it_stays_open_until_the_internet_is_back() {
+        let waits = format!("No internet | {WAITS}");
+        let (tx, events) = std::sync::mpsc::channel();
+        crate::hook::listen_in(tx);
+        let turn = show(State::Listening { style: None });
+        trouble(turn, Some(WAITS)); // in the middle of a recording: it has paused
+        assert!(said() == waits && offline());
+        assert!(!message_open()); // Esc is the recording's own: it cancels
+        leave(); // and so does the X
+        assert!(matches!(events.try_recv(), Ok(crate::Event::Cancel)));
+        trouble(turn, Some(BACK));
+        assert_eq!((said().as_str(), offline()), ("listening", false));
+        trouble(turn, Some(WAITS));
+        show(State::Writing { style: None }); // you stop meanwhile
+        assert!(said() == waits && offline() && message_open()); // at once, no "Writing" in between
+        waiting(true);
+        show(State::Listening { style: None }); // you say something else
+        assert_eq!((said().as_str(), offline(), message_open()), ("listening", false, false));
+        show(State::Writing { style: None });
+        assert!(said() == waits && message_open());
+        waiting(false);
+        assert_eq!((said().as_str(), offline(), message_open()), ("writing", false, false)); // it goes on
+        waiting(true);
+        close_message(); // Esc
+        assert_eq!((said().as_str(), offline()), ("hidden", false));
+        assert!(events.try_recv().is_err()); // there was no recording to cancel
+        // key refused, or Deepgram is down: that is another matter
+        trouble(show(State::Listening { style: None }), Some(crate::deepgram::Trouble::Key.while_recording()));
+        show(State::Writing { style: None });
+        assert_eq!(said(), "writing");
+        show(State::Hidden);
     }
 
     #[test]

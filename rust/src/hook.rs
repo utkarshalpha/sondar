@@ -181,6 +181,12 @@ pub fn again() {
     tell(WM_AGAIN);
 }
 
+/// For tests: who gets the events when there is no hook.
+#[cfg(test)]
+pub fn listen_in(tx: Sender<Event>) {
+    *TX.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+}
+
 pub fn send(e: Event) {
     if let Some(tx) = &*TX.lock().unwrap_or_else(|e| e.into_inner()) {
         let _ = tx.send(e);

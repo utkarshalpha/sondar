@@ -83,20 +83,28 @@ impl Trouble {
 
 // ------------------------------------------------------------------ what is asked for
 
-/// `lang`: "hi" (Hinglish), "multi" (Hindi and English) or "en".
+/// `lang`: "hi" (Hinglish) or "en".
 /// mip_opt_out: Deepgram keeps recordings to train its models unless every request says no.
 fn options(lang: &str) -> String {
-    format!("model=nova-3&language={lang}&punctuate=true&smart_format=true&diarize=true&mip_opt_out=true{}", keyterms(lang))
+    format!("model=nova-3&language={lang}&punctuate=true&smart_format=true&diarize=true&mip_opt_out=true{}", keyterms(&crate::util::words()))
 }
 
-/// Dictionary words as Deepgram key terms, so names are heard right. English only: other languages get them in the
-/// clean-up step instead.
-fn keyterms(lang: &str) -> String {
-    if lang != "en" {
-        return String::new();
-    }
+/// How many Dictionary words go along, counted from the first. Deepgram takes 500 pieces of words and refuses the whole
+/// dictation above that. A piece has at least one byte, so this many bytes always fit.
+pub fn heard(words: &[String]) -> usize {
+    let mut room = 450;
+    let fits = |w: &&String| {
+        let yes = w.len() <= room;
+        room = room.saturating_sub(w.len());
+        yes
+    };
+    words.iter().take(50).take_while(fits).count()
+}
+
+/// Dictionary words as Deepgram key terms, so names are heard right. The clean-up step gets all of them as well.
+fn keyterms(words: &[String]) -> String {
     let enc = |w: &str| w.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>();
-    crate::util::words().iter().take(50).map(|w| format!("&keyterm={}", enc(w))).collect()
+    words[..heard(words)].iter().map(|w| format!("&keyterm={}", enc(w))).collect()
 }
 
 // ------------------------------------------------------------------ connecting
@@ -1001,6 +1009,16 @@ pub fn keep_warm() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// More words than Deepgram takes would stop every dictation. (It once did, with fifty long names.)
+    #[test]
+    fn the_dictionary_never_stops_a_dictation() {
+        let many = |n: usize, w: &str| vec![w.to_string(); n];
+        assert_eq!((heard(&[]), heard(&many(3, "Shimla")), heard(&many(400, "Git"))), (0, 3, 50));
+        assert_eq!((heard(&many(50, &"x".repeat(60))), heard(&many(50, &"\u{0928}".repeat(60)))), (7, 2));
+        assert_eq!(keyterms(&["Shimla Hills".into(), "C++".into()]), "&keyterm=Shimla%20Hills&keyterm=C%2B%2B");
+        assert_eq!(keyterms(&many(400, &"y".repeat(45))).matches("&keyterm=").count(), 10);
+    }
 
     /// One broken link is nobody's business, the next try comes at once. Only when that finds no internet does the
     /// recording pause, and it stays paused until a link is up, or it is clear that the internet is not the trouble.

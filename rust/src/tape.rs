@@ -190,9 +190,12 @@ impl Tape {
         }
     }
 
-    /// Its words are out: it stays as `last recording.wav` until the next one.
+    /// Its words are out: it stays as `last recording.wav` until the next one. Where a player holds that file, this one
+    /// goes: left behind, it would be found at the next start and written a second time.
     pub fn done(mut self) {
-        self.finish_as(&home().join("last recording.wav"));
+        if !self.finish_as(&home().join("last recording.wav")) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 
     /// Its words could not be fetched: it waits here and goes out by itself later. False if it could not be saved.
@@ -254,6 +257,7 @@ pub fn waiting() -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn a_recording_survives_everything() {
@@ -291,6 +295,15 @@ mod tests {
         let last = fs::read(dir.join("last recording.wav")).unwrap();
         assert_eq!(last[..44], head(sound.len() + 640));
         assert!(waiting().is_empty());
+
+        // the last recording is open in a player: the next one is still over once its words are out
+        let player = fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("last recording.wav")).unwrap();
+        let mut t = Tape::new("en", None);
+        t.push(&sound);
+        t.done();
+        recover();
+        assert!(waiting().is_empty());
+        drop(player);
 
         // two in the same moment never overwrite each other
         let (mut a, mut b) = (Tape::new("en", None), Tape::new("en", None));

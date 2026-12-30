@@ -950,7 +950,7 @@ pub fn only_one(class: &str, page: Option<i32>) -> bool {
 
 /// Plays steps on a page that is not on the screen, one on each line: "size 900 620 1.5" (as without scaling, and the
 /// scaling), "light", "glass 3", "move 40 80", "click 40 80", "wheel 400 300 -120", "key shift+tab", "type hello",
-/// "clip text", "wait 500", and "shot home", which writes the picture into `out`. Everything else goes to `other`.
+/// "clip text", "wait 500", "sleep 500" (in real time), and "shot home", which writes the picture into `out`. Everything else goes to `other`.
 pub fn play(win: &Win, steps: &str, out: &Path, other: impl Fn(&str, &str)) {
     let px = |v: f32| (v * win.scale.get()).round() as i32;
     for step in steps.lines().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with('#')) {
@@ -985,6 +985,7 @@ pub fn play(win: &Win, steps: &str, out: &Path, other: impl Fn(&str, &str)) {
                     win.draw();
                 }
             }
+            ("sleep", &[ms]) => std::thread::sleep(Duration::from_millis(ms as u64)), // for what comes from the internet
             ("shot", _) => {
                 let (w, h) = win.size.get();
                 let file = out.join(format!("{rest}-{}-{w}x{h}.bgra", if t.get_dark() { "dark" } else { "light" }));

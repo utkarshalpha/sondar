@@ -41,7 +41,8 @@ pub fn run(measure: bool, page: Option<i32>) {
     window::run();
 }
 
-/// Draws the dashboard without showing it: `steps` as window.rs plays them, and "page 4". Pictures go into `out`.
+/// Draws the dashboard without showing it: `steps` as window.rs plays them, "page 4", and "tell" (what the pages say).
+/// Pictures go into `out`.
 pub fn shots(steps: &str, out: &Path) {
     window::PRETEND.set(Some(Default::default()));
     let Some((app, canvas)) = window::load(App::new) else { return };
@@ -51,6 +52,17 @@ pub fn shots(steps: &str, out: &Path) {
     let _ = std::fs::create_dir_all(out);
     window::play(&win, steps, out, |what, rest| match what {
         "page" => app.invoke_open(rest.parse().unwrap_or(0)),
+        "tell" => println!("{}", json!({
+            "page": app.get_page(), "trouble": app.get_trouble().as_str(), "damaged": app.get_damaged().as_str(),
+            "history": app.get_history().iter().map(|i| i.when.to_string()).collect::<Vec<_>>(), "waiting": app.get_waiting(),
+            "week": app.get_week().as_str(), "bars": app.get_bar_labels().iter().map(String::from).collect::<Vec<_>>(),
+            "days": app.get_days().iter().map(String::from).collect::<Vec<_>>(), "saved": app.get_saved().as_str(), "month": app.get_month().as_str(),
+            "style": app.get_mode().as_str(), "style note": app.get_style_note().as_str(), "word note": app.get_word_note().as_str(),
+            "deepgram": [app.get_dg_saved().as_str(), app.get_dg_msg().as_str()], "groq": [app.get_groq_saved().as_str(), app.get_groq_msg().as_str()],
+            "speak": app.get_speak().as_str(), "switches": [app.get_cleanup(), app.get_pill_words(), app.get_only_me(), app.get_with_windows()],
+            "groq left": app.get_groq_left().as_str(), "credit": app.get_balance().as_str(),
+            "opened": window::pretend(|p| p.opened.clone()), "closed": window::pretend(|p| p.closed),
+        })),
         _ => println!("unknown step: {what} {rest}"),
     });
 }
@@ -352,17 +364,10 @@ const WORD: usize = 60;
 
 fn show_words(app: &App) {
     let words = util::words();
-    let s = util::load_json("settings.json");
-    let (english, cleans) = (s["speak"].as_str().unwrap_or("en") == "en", s["cleanup"].as_bool().unwrap_or(true));
-    let groq = !util::key("groq").is_empty();
-    // Deepgram takes them for English only, and 50 of them; the clean-up takes all of them
-    app.set_word_note(match (words.len(), english, groq, cleans) {
-        (0, ..) => "",
-        (_, false, false, _) => "These words are not used right now. For Hindi and Hinglish they need a Groq key.",
-        (_, false, true, false) => "These words only help in styles right now, because \"Clean up what I say\" is off.",
-        (51.., true, false, _) | (51.., true, _, false) => "Without the clean-up only the first 50 words are used.",
-        _ => "",
-    }.into());
+    let cleans = util::load_json("settings.json")["cleanup"].as_bool().unwrap_or(true) && !util::key("groq").is_empty();
+    // Deepgram takes the first ones only; the clean-up takes all of them
+    let heard = crate::deepgram::heard(&words);
+    app.set_word_note(if cleans || heard == words.len() { String::new() } else { format!("Without the clean-up only the first {heard} words are used.") }.into());
     app.set_words(list(app.get_words(), words.into_iter().map(SharedString::from).collect()));
 }
 

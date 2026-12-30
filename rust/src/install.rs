@@ -26,8 +26,16 @@ fn apps_entry() -> String {
     format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Sondar{}", if testing() { " test" } else { "" })
 }
 
+/// A folder of Windows, by the name of its variable. In a test it is one beside SONDAR_HOME, whatever Windows says.
+fn place(name: &str) -> PathBuf {
+    match std::env::var_os("SONDAR_HOME") {
+        Some(test) => PathBuf::from(test).with_file_name(name),
+        None => PathBuf::from(std::env::var(name).unwrap_or_default()),
+    }
+}
+
 fn home() -> PathBuf {
-    PathBuf::from(std::env::var("LOCALAPPDATA").unwrap_or_default()).join("Programs").join("Sondar")
+    place("LOCALAPPDATA").join("Programs").join("Sondar")
 }
 
 fn target() -> PathBuf {
@@ -35,7 +43,7 @@ fn target() -> PathBuf {
 }
 
 fn menu() -> PathBuf {
-    PathBuf::from(std::env::var("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Start Menu\Programs")
+    place("APPDATA").join(r"Microsoft\Windows\Start Menu\Programs")
 }
 
 fn at_start() -> PathBuf {
@@ -120,7 +128,8 @@ fn stop_the_others() {
 pub fn install(with_windows: bool) -> Result<(), String> {
     let exe = target();
     let (new, old) = (exe.with_extension("exe.new"), exe.with_extension("exe.old"));
-    let copied = std::fs::create_dir_all(home().join("native")).and_then(|_| std::env::current_exe()).and_then(|me| std::fs::copy(me, &new));
+    // only what is in the file: a copy would keep the mark "from the internet", and Windows would ask at every start
+    let copied = std::fs::create_dir_all(home().join("native")).and_then(|_| std::env::current_exe()).and_then(std::fs::read).and_then(|me| std::fs::write(&new, me));
     if let Err(e) = copied {
         let _ = std::fs::remove_file(&new);
         return Err(format!("Sondar could not be copied to {}. {e}", home().display()));
@@ -157,6 +166,9 @@ pub fn install(with_windows: bool) -> Result<(), String> {
 }
 
 pub fn open_installed() {
+    if crate::window::pretend(|p| p.opened.push("Sondar".into())).is_some() {
+        return;
+    }
     let _ = Command::new(target()).arg("--open").spawn();
 }
 

@@ -35,7 +35,7 @@ pub fn run(removing: bool) {
     }
 }
 
-/// Draws it without showing it: `steps` as window.rs plays them, and "step 5".
+/// Draws it without showing it: `steps` as window.rs plays them, "step 5", "finish" (waits for the work), and "tell".
 pub fn shots(steps: &str, out: &Path) {
     window::PRETEND.set(Some(Default::default()));
     let Some((page, canvas)) = window::load(Setup::new) else { return };
@@ -51,8 +51,19 @@ pub fn shots(steps: &str, out: &Path) {
         }
         "found" => page.set_found(rest.into()),
         "problem" => page.set_problem(rest.into()),
+        "finish" => while page.get_step() == WORKING && window::pretend(|p| p.opened.is_empty()) == Some(true) {
+            thread::sleep(std::time::Duration::from_millis(50));
+            window::run_jobs();
+        },
+        "tell" => println!("{}", serde_json::json!({
+            "step": page.get_step(), "found": page.get_found().as_str(), "problem": page.get_problem().as_str(), "with windows": page.get_with_windows(),
+            "opened": window::pretend(|p| p.opened.clone()), "closed": window::pretend(|p| p.closed),
+        })),
         _ => println!("unknown step: {what} {rest}"),
     });
+    if GONE.load(Ordering::Relaxed) {
+        install::leave();
+    }
 }
 
 fn with(f: impl FnOnce(&Setup, &Win)) {
@@ -69,7 +80,8 @@ fn start(page: &Setup, removing: bool) {
     page.set_version(env!("CARGO_PKG_VERSION").into());
     page.set_folder(crate::util::home().display().to_string().into());
     page.set_removing(removing);
-    page.set_needs_key(crate::util::key("deepgram").is_empty());
+    // only a look: util::key would lock the keys, and if you press Cancel, version 1 could not read them any more
+    page.set_needs_key(crate::util::load_json("keys.json")["deepgram"].as_str().unwrap_or("").trim().is_empty());
     let (step, found) = match install::found() {
         _ if removing => (6, String::new()),
         Found::Nothing => (0, String::new()),

@@ -87,7 +87,8 @@ fn main() {
     }
     // draws the window without showing it: the steps come from a file, the pictures go beside it
     for (what, draw) in [("--dashboard-shots", dashboard::shots as fn(&str, &std::path::Path)), ("--setup-shots", setup::shots)] {
-        if let Some(steps) = after(what).map(std::path::Path::new) {
+        // it presses real buttons, so only with a home of its own
+        if let Some(steps) = after(what).filter(|_| std::env::var_os("SONDAR_HOME").is_some()).map(std::path::Path::new) {
             return draw(&std::fs::read_to_string(steps).unwrap_or_default(), steps.parent().unwrap_or(steps));
         }
     }

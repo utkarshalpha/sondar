@@ -20,7 +20,6 @@ slint::slint! {
         in-out property <bool> one-line;    // and that box has one line only
         in-out property <length> caret-x;   // where the text cursor is in the window
         in-out property <length> caret-y;
-        in property <length> hair: 1px;     // a thin line: always a whole number of points on the screen
         in-out property <length> room: 900px;   // how wide the window is
         in-out property <int> cursor;       // 0 arrow, 1 hand, 2 text
         in-out property <int> hover;        // window buttons: 1 minimize, 2 maximize, 3 close
@@ -186,29 +185,34 @@ slint::slint! {
     }
 
     // one of several: a dot, a name, a line on what it is
+    // a thin line: always a whole number of points on the screen, so that all of them are equally thin
+    component Line inherits Rectangle { height: max(1, floor(1px / 1phx + 0.01)) * 1phx; background: T.line; }
+
     component Choice inherits Tap {
         in property <string> name;
         in property <string> what;
         in property <bool> on;
         in property <bool> first;
         in property <length> column: 64px;
+        in property <bool> large;           // on Styles: a larger name
+        in property <int> lines: 2;         // how much of the text is shown
         gap: -4px; border-radius: 8px;
         background: root.down ? T.chiphover : root.hot ? T.chip : transparent;
         animate background { duration: T.quick; }
         VerticalLayout { padding: 12px; padding-left: 16px; padding-right: 16px; spacing: 8px;
-            HorizontalLayout { spacing: 12px;
+            HorizontalLayout { spacing: 10px;
                 VerticalLayout { alignment: start; padding-top: 1px;
-                    Rectangle { width: 18px; height: 18px; border-radius: 9px; border-width: 2px; border-color: root.on ? T.link : T.sub;
-                        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.on ? T.link : transparent; } }
+                    Rectangle { width: 18px; height: 18px; border-radius: 9px; border-width: 2px; border-color: root.on ? T.blue : T.sub;
+                        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.on ? T.blue : transparent; } }
                 }
-                Text { text: root.name; font-size: 14px; font-weight: 600; color: T.ink; min-width: root.column; }
-                VerticalLayout { padding-top: 1px; horizontal-stretch: 1;
-                    Text { text: root.what; font-size: 13px; color: T.sub; wrap: word-wrap; max-lines: 2; overflow: elide; }
+                Text { text: root.name; font-size: root.large ? 15px : 14px; font-weight: root.large ? 700 : 600; color: T.ink; min-width: root.column; }
+                VerticalLayout { padding-top: root.large ? 2px : 1px; horizontal-stretch: 1;
+                    Text { text: root.what; font-size: 13px; color: T.sub; wrap: word-wrap; max-lines: root.lines; overflow: elide; }
                 }
             }
             @children
         }
-        if !root.first: Rectangle { y: 0px; height: T.hair; background: T.line; }
+        if !root.first: Line { y: 0px; }
     }
 
     // ------------------------------------------------------------------ parts you write in
@@ -223,7 +227,7 @@ slint::slint! {
         forward-focus: ti;
         height: tall ? max(96px, ti.preferred-height + 20px) : 36px;
         border-radius: 8px; background: T.chip;
-        border-width: ti.has-focus ? 2px : 1px; border-color: ti.has-focus ? T.link : T.box;
+        border-width: ti.has-focus ? 2px : 1px; border-color: ti.has-focus ? T.blue : T.edge;
         ta := TouchArea {
             // around the text, not behind it: the text itself keeps the mouse
             clicked => { ti.focus(); }
@@ -337,7 +341,7 @@ slint::slint! {
         }
     }
 
-    component Edge inherits Rectangle { height: T.hair; background: T.line; }    // there is more above it
+    component Edge inherits Line { }    // there is more above it
 
     component Scroll inherits Rectangle {
         in property <length> top: 4px;
@@ -375,7 +379,7 @@ slint::slint! {
         padding: 16px; padding-bottom: 12px; padding-left: T.pad; padding-right: T.pad; spacing: 12px;
         VerticalLayout { spacing: 4px; horizontal-stretch: 1;
             Text { text: root.title; font-size: 24px; font-weight: 700; color: T.ink; }
-            if root.note != "": Text { text: root.note; font-size: 13px; color: T.sub; wrap: word-wrap; }
+            if root.note != "": Text { text: root.note; font-size: 12.5px; color: T.sub; wrap: word-wrap; }
         }
         VerticalLayout { alignment: start; padding-top: 2px; @children }
     }
@@ -398,7 +402,6 @@ slint::slint! {
         }
     }
 
-    component Line inherits Rectangle { height: T.hair; background: T.line; }
 
     component Row inherits HorizontalLayout {
         in property <string> label;
@@ -446,18 +449,18 @@ slint::slint! {
         in property <string> said;
         in property <string> wrote;
         in property <bool> on;
-        spacing: 12px; padding-left: 30px;
+        spacing: 10px; padding-left: 28px;
         Rectangle { horizontal-stretch: 1; preferred-width: 100px; min-width: 100px; border-radius: 8px; background: T.chip;
-            VerticalLayout { padding: 8px; padding-left: 12px; padding-right: 12px; spacing: 2px; alignment: start;
-                Text { text: "You say"; font-size: 12px; font-weight: 600; color: T.sub; }
-                Text { text: "“" + root.said + "”"; font-size: 13px; color: T.sub; wrap: word-wrap; }
+            VerticalLayout { padding: 8px; padding-left: 10px; spacing: 2px; alignment: start;
+                Text { text: "You say"; font-size: 10.5px; font-weight: 700; color: T.sub; }
+                Text { text: "“" + root.said + "”"; font-size: 12.5px; color: T.sub; wrap: word-wrap; }
             } }
-        VerticalLayout { alignment: center; Text { text: "→"; font-size: 17px; color: T.sub; } }
+        VerticalLayout { alignment: center; Text { text: "→"; font-size: 16px; color: T.sub; } }
         Rectangle { horizontal-stretch: 1; preferred-width: 100px; min-width: 100px; border-radius: 8px; background: T.chip;
-            border-width: 1px; border-color: root.on ? T.link : T.line;
-            VerticalLayout { padding: 8px; padding-left: 12px; padding-right: 12px; spacing: 2px; alignment: start;
-                Text { text: "Sondar writes"; font-size: 12px; font-weight: 600; color: root.on ? T.link : T.sub; }
-                Text { text: root.wrote; font-size: 13px; font-weight: 600; color: T.ink; wrap: word-wrap; }
+            border-width: 1px; border-color: root.on ? T.blue : T.edge;
+            VerticalLayout { padding: 8px; padding-left: 10px; spacing: 2px; alignment: start;
+                Text { text: "Sondar writes"; font-size: 10.5px; font-weight: 700; color: root.on ? T.blue : T.sub; }
+                Text { text: root.wrote; font-size: 12.5px; font-weight: 600; color: T.ink; wrap: word-wrap; }
             } }
     }
 
@@ -487,7 +490,7 @@ slint::slint! {
         callback copy;
         callback toggle;
         height: lay.preferred-height;
-        if !root.first: Rectangle { y: 0px; x: T.pad; width: root.width - 2 * T.pad; height: T.hair; background: T.line; }
+        if !root.first: Line { y: 0px; x: T.pad; width: root.width - 2 * T.pad; }
         lay := HorizontalLayout { width: root.width; padding: 12px; padding-left: T.pad; padding-right: T.pad; spacing: 12px;
             VerticalLayout { alignment: start; padding-top: 6px; Text { text: root.it.when; width: 100px; font-size: 12px; font-weight: 600; color: T.sub; } }
             VerticalLayout { spacing: 4px; padding-top: 4px; alignment: start; horizontal-stretch: 1;
@@ -540,6 +543,8 @@ slint::slint! {
         in property <string> mode;
         in property <string> style-name;
         in property <string> style-note;
+        in property <string> formal-for;    // what the two built-in styles are for
+        in property <string> prompt-for;
         in property <bool> style-gone;          // the one you had picked is not there any more
         in property <[MyStyle]> my-styles;
         in-out property <bool> making;
@@ -796,8 +801,8 @@ slint::slint! {
 
                     // ------------------------------------------------ Styles
                     if root.page == 2: Page { title: "Styles"; form: root.making;
-                        note: "Ctrl + Shift + Win writes what you say in the style you pick here. Ctrl + Win alone "
-                            + (!root.cleans ? "pastes it as you said it." : root.speak == "mixed" ? "writes it in plain English." : "only cleans it up.")
+                        note: (!root.cleans ? "Ctrl + Win pastes what you say as it is. Ctrl + Shift + Win writes it in the style you pick."
+                            : (root.speak == "mixed" ? "Ctrl + Win cleans up what you say and writes it in English." : "Ctrl + Win cleans up what you say, in the language you spoke.") + " Ctrl + Shift + Win also writes it in the style you pick.")
                             + (root.style-gone ? "\nThe style you used before is not there any more. Formal is used now." : "");
                         if root.no-groq: Card {
                             Row { label: "Styles need a Groq key"; what: "It is free within daily limits."; action: "Add key"; act => { root.visit(4); } }
@@ -820,47 +825,47 @@ slint::slint! {
                         }
                         if !root.making: Rectangle { border-radius: 12px; background: T.card; border-width: 1px; border-color: T.edge; clip: true;
                             VerticalLayout {
-                                Choice { name: "Formal"; what: root.speak == "en" ? "For work. Calm, clear English, even when you are angry." : "For work. Calm, clear English, even when you are angry or speak Hindi."; first: true; column: 112px;
+                                Choice { name: "Formal"; what: root.formal-for; first: true; large: true;
                                     on: root.mode == "formal"; clicked => { root.pick-style("formal"); }
                                     Example { on: root.mode == "formal"; said: root.speak == "en" ? "hey the report is still not here, I asked three times, I need it by tomorrow morning" : "yaar report abhi tak nahi aayi, teen baar bola, kal subah tak chahiye";
                                         wrote: "I haven't received the report yet. I've asked three times now, so could you please send it by tomorrow morning?"; }
                                 }
-                                Choice { name: "Prompt"; what: "For AI agents. Turns what you say into a clear task."; column: 112px;
+                                Choice { name: "Prompt"; what: root.prompt-for; large: true;
                                     on: root.mode == "prompt"; clicked => { root.pick-style("prompt"); }
                                     Example { on: root.mode == "prompt"; said: root.speak == "en" ? "there is an error when I sign in, maybe the token expires, don't change the code yet" : "login pe error aa raha hai, shayad token expire ho raha hai, abhi code mat badlo";
-                                        wrote: "Signing in shows an error. I suspect the token is expiring. Investigate and tell me what you find, but change no code yet."; }
+                                        wrote: "Signing in shows an error. I suspect the token is expiring. Investigate and tell me what you find, and don't change any code yet."; }
                                 }
-                                for st in root.my-styles: Choice { name: st.name; what: st.rules; column: 112px; on: root.mode == "u:" + st.name; clicked => { root.pick-style("u:" + st.name); }
-                                    if root.asking != "style " + st.name: HorizontalLayout { padding-left: 30px; spacing: 8px; alignment: start;
+                                for st in root.my-styles: Choice { name: st.name; what: st.rules; large: true; lines: 1; on: root.mode == "u:" + st.name; clicked => { root.pick-style("u:" + st.name); }
+                                    if root.asking != "style " + st.name: HorizontalLayout { padding-left: 28px; spacing: 8px; alignment: start;
                                         Btn { label: "Edit"; take: root.back-to == "edit " + st.name; clicked => { root.edit-style(st.name, st.rules); } }
                                         Btn { label: "Delete"; take: root.back-to == "style " + st.name; clicked => { root.ask("style " + st.name); } }
                                     }
-                                    if root.asking == "style " + st.name: Ask { padding-left: 30px; question: "Delete this style?"; yes: "Delete style";
+                                    if root.asking == "style " + st.name: Ask { padding-left: 28px; question: "Delete this style?"; yes: "Delete style";
                                         no => { root.back(); } sure => { root.asking = ""; root.back-to = "new"; root.delete-style(st.name); } }
                                 }
                                 if root.my-styles.length < 6: Tap { height: 48px; gap: -4px; take: root.back-to == "new"; border-radius: 8px; background: self.down ? T.chiphover : self.hot ? T.chip : transparent;
                                     clicked => { root.edit-style("", ""); }
-                                    HorizontalLayout { padding-left: 16px; padding-right: 16px; spacing: 12px;
-                                        Text { text: "+"; width: 18px; horizontal-alignment: center; vertical-alignment: center; font-size: 17px; font-weight: 700; color: T.link; }
-                                        Text { text: "Create your own style"; font-size: 14px; font-weight: 600; color: T.link; vertical-alignment: center; }
+                                    HorizontalLayout { padding-left: 16px; padding-right: 16px; spacing: 10px;
+                                        Text { text: "+"; width: 18px; horizontal-alignment: center; vertical-alignment: center; font-size: 19px; font-weight: 700; color: T.blue; }
+                                        Text { text: "Create your own style"; font-size: 14px; font-weight: 700; color: T.blue; vertical-alignment: center; }
                                         Text { text: "Give it a name and say how it should sound."; font-size: 13px; color: T.sub; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
                                     }
-                                    Rectangle { y: 0px; height: T.hair; background: T.line; }
+                                    Line { y: 0px; }
                                 }
                                 if root.my-styles.length >= 6: Rectangle { height: 48px;
-                                    Text { x: 46px; text: "You have 6 styles of your own. That is the most Sondar keeps."; font-size: 13px; color: T.sub; }
-                                    Rectangle { y: 0px; height: T.hair; background: T.line; }
+                                    Text { x: 44px; text: "You have 6 styles of your own. That is the most Sondar keeps."; font-size: 13px; color: T.sub; }
+                                    Line { y: 0px; }
                                 }
                             }
                         }
                     }
 
                     // ------------------------------------------------ Dictionary
-                    if root.page == 3: Page { title: "Dictionary"; note: "Names and words Sondar gets wrong. Add them here and Sondar knows how you spell them.";
-                        Card {
+                    if root.page == 3: Page { title: "Dictionary"; note: "Words Sondar gets wrong, like names. Add them once and they are spelled right every time.";
+                        Card { tight: true;
                             HorizontalLayout { spacing: 8px;
-                                word := Field { hint: "Add a name, brand or product"; horizontal-stretch: 1; text <=> root.draft; entered => { root.add-word(); } edited => { root.word-msg = ""; } }
-                                Btn { width: 88px; height: 36px; look: 1; enabled: root.draft != ""; label: "Add"; clicked => { root.add-word(); word.focus(); } }
+                                word := Field { height: 40px; hint: "Add a name, brand or product"; horizontal-stretch: 1; text <=> root.draft; entered => { root.add-word(); } edited => { root.word-msg = ""; } }
+                                Btn { width: 96px; height: 40px; look: 1; enabled: root.draft != ""; label: "Add"; clicked => { root.add-word(); word.focus(); } }
                             }
                             if root.removed != "": HorizontalLayout { spacing: 12px;
                                 Text { text: root.removed + " is removed."; min-width: 0px; font-size: 13px; color: T.sub; vertical-alignment: center; overflow: elide; }
@@ -870,10 +875,10 @@ slint::slint! {
                             if root.word-msg != "": Text { text: root.word-msg; font-size: 13px; font-weight: 600; color: T.bad; wrap: word-wrap; }
                             if root.word-note != "": Text { text: root.word-note; font-size: 13px; color: T.sub; wrap: word-wrap; }
                         }
-                        Card { title: "Your words";
-                            if root.words.length == 0: Text { text: "None yet."; font-size: 13px; color: T.sub; }
-                            VerticalLayout { spacing: 4px;
-                                for w[i] in root.words: HorizontalLayout { spacing: 12px; height: 32px;
+                        Card { title: "Your words"; tight: true;
+                            if root.words.length == 0: Text { text: "No words yet. Add the ones Sondar gets wrong."; font-size: 13px; color: T.sub; }
+                            VerticalLayout { spacing: 9px;
+                                for w[i] in root.words: HorizontalLayout { spacing: 12px; height: 30px;
                                     Text { text: w; font-size: 14px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
                                     VerticalLayout { alignment: center; Btn { label: "Remove"; clicked => { word.focus(); root.remove-word(i); } } }
                                 }

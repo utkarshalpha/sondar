@@ -83,6 +83,7 @@ fn start(app: &App) {
     app.on_set_text(|name: SharedString, value: SharedString| {
         saved(util::save_setting(&name, json!(value.as_str())));
         page(show_settings);
+        page(show_styles); // what Formal is for depends on the language you speak
     });
     app.on_set_flag(|name: SharedString, on| {
         saved(if name == "with windows" { install::start_with_windows(on) } else { util::save_setting(&name, json!(on)) });
@@ -282,6 +283,8 @@ fn show_styles(app: &App) {
     let mode = styles::current();
     app.set_style_name(styles::label(&mode).into());
     app.set_style_note(styles::note(&mode).into());
+    app.set_formal_for(styles::note("formal").into());
+    app.set_prompt_for(styles::note("prompt").into());
     app.set_style_gone(styles::gone());
     app.set_mode(mode.into());
     let mine = styles::mine().into_iter().map(|(name, rules)| MyStyle { name: name.into(), rules: rules.into() });
@@ -803,6 +806,11 @@ mod tests {
         play(&win, "page 2");
         app.invoke_pick_style("prompt".into());
         assert_eq!((setting("mode"), app.get_style_name().as_str()), (json!("prompt"), "Prompt"));
+        // Home and Styles say the same about a style, and it follows the language you speak
+        assert_eq!(app.get_style_note(), app.get_prompt_for());
+        assert!(!app.get_formal_for().contains("Hindi"));
+        app.invoke_set_text("speak".into(), "hinglish".into());
+        assert!(app.get_formal_for().contains("Hindi"));
         app.set_making(true);
         app.set_d_name("Formal".into());
         assert!(!app.invoke_save_style() && app.get_style_error().contains("itself"));

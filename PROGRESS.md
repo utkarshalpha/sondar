@@ -11,8 +11,8 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 | 0 | The engine: shortcut, live words, clean-up, paste, never lose a word, first words sooner | done |
 | 1 | The pill: same room at both ends, short messages, waits when the internet drops | done |
 | 2 | The window: Home, where everything fits, and History, which can be deleted and says what happened | done |
-| 3 | The window: Styles and Dictionary | now |
-| 4 | The window: Settings and Usage | next |
+| 3 | The window: Styles, where deleting asks first, and Dictionary, where a long list can be scrolled and Undo brings a word back | done |
+| 4 | The window: Settings and Usage | now |
 | 5 | Setup that asks first, and removes itself cleanly | next |
 | 6 | README, privacy policy, licence notices, code signing files | next |
 | 7 | Film | next |
@@ -171,4 +171,8 @@ exe              about 7.3 MB
 - When another program holds the history file, nothing is lost: the words go in with the next dictation.
 - The window works with the keyboard alone: Tab, arrow keys, Enter, Space and Esc.
 - 38 checks. The new ones press keys in a window that is drawn in memory only.
-- Styles, Dictionary, Usage and Settings open in the new window too; how they look is the next step.
+- Styles and Dictionary look as before. New: deleting a style asks first, and writing one has the page to itself. A long word list can be scrolled (before, its end was out of reach), Undo brings a removed word back, a word that is already there is said, and several words can be added at once with commas.
+- Correcting a style does not switch you to it any more. The examples are in English when Sondar is set to English, and without a Groq key the page says that styles need one.
+- What a style is for is written in one place now, so Home and Styles always say the same.
+- Every divider is equally thin, at every screen size.
+- Usage and Settings open in the new window too; how they look is the next step.

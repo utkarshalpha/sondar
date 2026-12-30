@@ -218,8 +218,9 @@ pub fn label(mode: &str) -> String {
 /// One line on what a style is for.
 pub fn note(mode: &str) -> String {
     match mode {
-        "prompt" => "For AI agents. Turns what you say into a clear task.".into(),
+        "prompt" => "For AI agents. A clear task they get right the first time.".into(),
         m if m.starts_with("u:") => mine().into_iter().find(|(n, _)| n == &m[2..]).map(|(_, r)| r).unwrap_or_default(),
+        _ if crate::util::load_json("settings.json")["speak"].as_str().unwrap_or("en") == "en" => "For work. Calm, clear English, even when you are angry.".into(),
         _ => "For work. Calm, clear English, even when you are angry or speak Hindi.".into(),
     }
 }

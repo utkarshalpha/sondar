@@ -1,6 +1,7 @@
 //! Everything Sondar tells you in the pill, in one place. It speaks up only when your words are not where you wanted
 //! them, or when it needs something from you: no advice, no questions, and not a word about a press that came to nothing.
 //! If a message names a reason, the code that shows it has checked that reason.
+use crate::dashboard::{HISTORY, SETTINGS};
 use crate::audio::NoMic;
 use crate::deepgram::{Ended, Trouble};
 use crate::pill::{say, Act, Msg};
@@ -20,8 +21,8 @@ pub fn pasted(how: How, style: Option<String>, again: bool) -> Msg {
     };
     let m = |more: &str| say(&text, more).stay(6.0);
     match why {
-        Why::NoKey => m("it needs a Groq key").button("Open Settings", Act::OpenSettings),
-        Why::KeyRefused => m("Groq key refused").button("Open Settings", Act::OpenSettings),
+        Why::NoKey => m("it needs a Groq key").button("Open Settings", Act::Open(SETTINGS)),
+        Why::KeyRefused => m("Groq key refused").button("Open Settings", Act::Open(SETTINGS)),
         Why::Limit => m("Groq limit reached"),
         Why::NoAnswer => m("Groq couldn't do it"),
     }
@@ -38,7 +39,7 @@ pub fn copied() -> Msg {
 }
 
 pub fn copy_failed() -> Msg {
-    say("Couldn't copy", "").problem().button("Open", Act::OpenSettings).stay(8.0)
+    say("Couldn't copy", "").problem().button("Open", Act::Open(HISTORY)).stay(8.0)
 }
 
 /// It took long, and you are somewhere else by now: nothing is pasted into the wrong place.
@@ -66,7 +67,7 @@ pub fn cancelled(text: String) -> Msg {
 }
 
 pub fn no_key() -> Msg {
-    say("Add your Deepgram key to start", "").button("Open Settings", Act::OpenSettings).stay(8.0)
+    say("Add your Deepgram key to start", "").button("Open Settings", Act::Open(SETTINGS)).stay(8.0)
 }
 
 /// There is no sound to be had.
@@ -102,8 +103,8 @@ pub fn not_sent(why: Trouble, kept: bool) -> Msg {
     };
     let m = say(text, more).problem().stay(8.0);
     match why {
-        Trouble::Key => m.button("Open Settings", Act::OpenSettings),
-        Trouble::Credit => m.button("Open Settings", Act::OpenSettings),
+        Trouble::Key => m.button("Open Settings", Act::Open(SETTINGS)),
+        Trouble::Credit => m.button("Open Settings", Act::Open(SETTINGS)),
         _ => m,
     }
 }

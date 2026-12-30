@@ -1,1238 +1,951 @@
-//! The dashboard: `sondar-native --dashboard`, its own small process, started from the tray. It lives only
-//! while its window is open; closing it ends the process, so Windows gets every byte back.
-//! Drawn by Slint's light software renderer straight into one Windows-format buffer, on a window whose
-//! see-through parts show Windows' live Acrylic glass. No Windows title bar: our own minimize / maximize / close.
-use std::{cell::RefCell, rc::Rc};
+//! What the dashboard shows and does. It runs as its own process, only while it is open: closing it gives all of its
+//! memory back. How it looks is in ui.rs, the window around it in window.rs.
+use std::cell::{Cell, RefCell};
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType, TargetPixel};
-use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, LogicalPosition, Model, PhysicalSize, SharedString};
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::*;
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::MARGINS;
-use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use serde_json::json;
+use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
 
-use crate::history;
-use crate::tray::{icon, wide};
+use crate::history::{self, Entry};
+use crate::ui::{App, Item, MyStyle, T};
+use crate::window::{self, Frame, Ui, Win};
+use crate::{install, styles, util};
 
 pub const CLASS: &str = "SondarDashboard";
+const PAGE: &str = "https://github.com/utkarshalpha/sondar";
+// pages, as ui.rs counts them
+pub const HISTORY: i32 = 1;
+pub const SETTINGS: i32 = 4;
+pub const USAGE: i32 = 5;
 
-slint::slint! {
-    export struct Item { when: string, text: string, long: bool, short: string }
-    export struct MyStyle { name: string, rules: string }
-
-    export global T {
-        in-out property <bool> dark;
-        out property <color> ink: dark ? #F5F7FF : #0B1533;
-        out property <color> sub: dark ? #EEF2FFB3 : #0B1533A6;
-        in-out property <int> glass: 2;
-        // our tint over Windows' blur: Clear none, Light, Balanced, Frosted the most
-        out property <color> base: glass == 0 ? transparent : glass == 1 ? (dark ? #1C203040 : #F3F6FF40) : glass == 2 ? (dark ? #1C203080 : #F3F6FF80) : (dark ? #1C2030BC : #F3F6FFBC);
-        out property <color> side: dark ? #ffffff0d : #ffffff30;
-        out property <color> main: dark ? #ffffff08 : #ffffff1c;
-        out property <color> edge: dark ? #ffffff1a : #ffffff70;
-        out property <color> card: dark ? #161C3090 : #ffffff8c;
-        out property <color> navon: dark ? #ffffff1f : #ffffffb0;
-        out property <color> navhover: dark ? #ffffff12 : #ffffff55;
-        out property <color> chip: dark ? #ffffff10 : #0E1A3A0d;
-        out property <color> chiphover: dark ? #ffffff1c : #0E1A3A1c;
-        out property <color> glyph: dark ? #ffffff : #1B1B1B;
-        out property <color> caphover: dark ? #ffffff14 : #00000012;
-        out property <color> hero: dark ? #1D3C9CCC : #0B1A44D8;
-        out property <color> barsoft: dark ? #6E95FF40 : #2F6BF045;
-        out property <color> blue: #2F6BF0;
+/// Opens the dashboard, or brings the open one to the front. Runs until it is closed. `measure`: it closes by itself, so
+/// that its memory can be measured. `page`: the one to begin with.
+pub fn run(measure: bool, page: Option<i32>) {
+    if !window::only_one(CLASS, page) {
+        return;
     }
-
-    component CapBtn inherits Rectangle {
-        in property <int> kind;   // 1 minimize, 2 maximize, 3 restore, 4 close
-        in property <bool> hot;
-        in property <bool> down;
-        property <bool> close: kind == 4;
-        property <color> ink: hot && close ? #ffffff : T.glyph;
-        width: 46px;
-        background: hot ? (close ? (down ? #A52314 : #C42B1C) : (down ? T.chiphover : T.caphover)) : transparent;
-        if kind == 1: Rectangle { width: 10px; height: 1px; background: ink; }
-        if kind == 2: Rectangle { width: 10px; height: 10px; border-width: 1px; border-color: ink; border-radius: 2px; }
-        if kind == 3: Rectangle { width: 10px; height: 10px;
-            Rectangle { x: 2px; y: 0px; width: 8px; height: 8px; border-width: 1px; border-color: ink; border-radius: 2px; }
-            Rectangle { x: 0px; y: 2px; width: 8px; height: 8px; border-width: 1px; border-color: ink; border-radius: 2px; background: T.dark ? #1A2140 : #F3F6FF; } }
-        if kind == 4: Text { text: "✕"; font-family: "Segoe UI Symbol"; font-size: 12px; color: ink; }
+    let Some((app, canvas)) = window::load(App::new) else { return };
+    start(&app);
+    if let Some(page) = page {
+        app.invoke_open(page);
     }
-    component Nav inherits Rectangle {
-        in property <string> label;
-        in property <bool> on;
-        callback clicked;
-        height: 34px;
-        border-radius: 8px;
-        background: on ? T.navon : (ta.has-hover ? T.navhover : transparent);
-        animate background { duration: 120ms; }
-        ta := TouchArea { clicked => { root.clicked(); } }
-        Text { x: 12px; height: parent.height; text: label; font-size: 14px; color: T.ink; font-weight: 600; vertical-alignment: center; }
+    let frame = Frame { class: CLASS, title: "Sondar", size: (900.0, 620.0), smallest: Some((720.0, 460.0)) };
+    let Some(win) = window::open(Ui::Main(app), canvas, frame) else { return };
+    win.look_every_2s(look);
+    if measure {
+        win.close_after(12_000);
     }
-    component Btn inherits Rectangle {
-        in property <string> label;
-        in property <bool> primary;
-        callback clicked;
-        width: txt.preferred-width + 20px; height: 26px; border-radius: 7px;
-        background: primary ? (b.has-hover ? #2559D9 : T.blue) : (b.has-hover ? T.chiphover : T.chip);
-        b := TouchArea { clicked => { root.clicked(); } }
-        txt := Text { text: label; font-size: 12px; font-weight: 600; color: primary ? #ffffff : T.ink; }
-    }
-    component Card inherits Rectangle {
-        in property <string> title;
-        in property <string> action;
-        callback act;
-        background: T.card;
-        border-radius: 12px;
-        border-width: 1px; border-color: T.edge;
-        VerticalLayout {
-            padding: 14px; spacing: 9px; alignment: start;
-            if title != "" || action != "": HorizontalLayout {
-                height: 26px;
-                Text { text: title; font-size: 17px; font-weight: 700; color: T.ink; vertical-alignment: center; }
-                if action != "": Btn { label: action; clicked => { root.act(); } }
-            }
-            @children
-        }
-    }
-    component Key inherits Rectangle {
-        in property <string> t;
-        width: txt.preferred-width + 20px; height: 30px; border-radius: 7px;
-        background: #CBC3B4;
-        Rectangle { y: 0; height: parent.height - 3px; border-radius: 7px; background: #FBF8F2; }
-        txt := Text { y: 4px; text: t; font-size: 17px; font-weight: 600; color: #0E1A3A; }
-    }
-    component Switch inherits Rectangle {
-        in property <string> label;
-        in property <string> what;
-        in property <bool> on;
-        callback flipped(bool);
-        height: max(44px, sl.preferred-height + 12px);
-        sw := TouchArea { clicked => { root.flipped(!root.on); } }
-        sl := VerticalLayout { x: 0; width: parent.width - 60px; alignment: center; spacing: 2px;
-            Text { text: root.label; font-size: 14px; font-weight: 700; color: T.ink; }
-            Text { text: root.what; font-size: 12px; color: T.sub; wrap: word-wrap; }
-        }
-        Rectangle { x: parent.width - 44px; width: 40px; height: 22px; border-radius: 11px;
-            background: root.on ? T.blue : T.chiphover; animate background { duration: 120ms; }
-            Rectangle { x: root.on ? 20px : 2px; y: 2px; width: 18px; height: 18px; border-radius: 9px; background: #ffffff;
-                animate x { duration: 120ms; } }
-        }
-    }
-    component HKey inherits Rectangle {
-        in property <string> t;
-        width: hk.preferred-width + 14px; height: 22px; border-radius: 6px;
-        background: #ffffff24; border-width: 1px; border-color: #ffffff30;
-        hk := Text { text: t; font-size: 11px; font-weight: 700; color: #ffffff; }
-    }
-    component KeyS inherits Rectangle {
-        in property <string> t;
-        width: kt.preferred-width + 14px; height: 24px; border-radius: 6px;
-        background: T.chip; border-width: 1px; border-color: T.edge;
-        kt := Text { text: t; font-size: 11.5px; font-weight: 700; color: T.ink; }
-    }
-    component Style inherits Rectangle {
-        in property <string> name;
-        in property <string> note;
-        in property <string> tag;
-        in property <bool> on;
-        callback clicked;
-        height: 52px; border-radius: 9px;
-        background: s.has-hover ? T.chiphover : T.chip;
-        border-width: on ? 2px : 0px; border-color: T.blue;
-        animate background { duration: 120ms; }
-        s := TouchArea { clicked => { root.clicked(); } }
-        VerticalLayout {
-            padding-left: 12px; padding-right: 10px; alignment: center;
-            HorizontalLayout {
-                Text { text: name; font-weight: 700; color: T.ink; }
-                Text { text: on ? "✓" : ""; font-size: 13px; font-weight: 700; horizontal-alignment: right; vertical-alignment: center; color: T.blue; }
-            }
-            Text { text: note; font-size: 11px; color: T.sub; overflow: elide; }
-        }
-    }
-
-    component KeyBox inherits VerticalLayout {
-        in property <string> name;
-        in property <string> what;
-        in property <string> saved;
-        in property <string> msg;
-        in property <bool> ok;
-        in-out property <string> draft;
-        callback save();
-        callback get();
-        spacing: 8px;
-        HorizontalLayout { spacing: 8px; height: 24px;
-            Text { text: name; font-size: 14px; font-weight: 700; color: T.ink; vertical-alignment: center; }
-            Text { text: saved == "" ? "Not added yet" : "Saved:  " + saved; font-size: 12.5px; color: saved == "" ? #E5484D : T.sub; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-            VerticalLayout { alignment: center; Btn { label: "Get a free key"; clicked => { root.get(); } } }
-        }
-        Text { text: what; font-size: 12px; color: T.sub; wrap: word-wrap; }
-        HorizontalLayout { spacing: 8px; height: 38px;
-            Rectangle { border-radius: 9px; background: T.chip; border-width: ki.has-focus ? 2px : 1px; border-color: ki.has-focus ? T.blue : T.edge;
-                TouchArea { clicked => { ki.focus(); } }
-                ki := TextInput { x: 12px; width: parent.width - 24px; height: parent.height; vertical-alignment: center; single-line: true; input-type: password;
-                    text <=> root.draft; font-size: 13.5px; color: T.ink; accepted => { root.save(); } }
-                if root.draft == "": Text { x: 13px; height: parent.height; vertical-alignment: center; text: saved == "" ? "Paste your key here (Ctrl + V)" : "Paste a new key to replace it"; color: T.sub; }
-            }
-            Rectangle { width: 96px; border-radius: 9px; background: root.draft == "" ? T.chip : (sb.has-hover ? #2559D9 : T.blue);
-                sb := TouchArea { clicked => { root.save(); } }
-                Text { text: "Save"; color: root.draft == "" ? T.sub : #ffffff; font-weight: 700; } }
-        }
-        if msg != "": Text { text: msg; font-size: 12px; font-weight: 600; color: ok ? #2BB673 : #E5484D; wrap: word-wrap; }
-    }
-    component Example inherits Rectangle {
-        in property <string> name;
-        in property <string> keys;
-        in property <string> said;
-        in property <string> wrote;
-        in property <bool> on;
-        in property <bool> fixed;
-        callback clicked;
-        preferred-width: 100px; horizontal-stretch: 1; // the two cards of a row share the width evenly
-        background: ta.has-hover && !fixed ? T.chiphover : T.card;
-        border-radius: 12px; border-width: on ? 2px : 1px; border-color: on ? T.blue : T.edge;
-        animate background { duration: 120ms; }
-        ta := TouchArea { clicked => { if (!root.fixed) { root.clicked(); } } }
-        VerticalLayout { padding: 16px; spacing: 7px; alignment: start;
-            HorizontalLayout {
-                Text { text: name; font-size: 17px; font-weight: 700; color: T.ink; }
-                Text { text: fixed ? keys : (on ? "✓  In use" : "Use this"); horizontal-alignment: right; vertical-alignment: center; font-size: 12px; font-weight: 700; color: on ? T.blue : T.sub; }
-            }
-            Rectangle { height: 2px; }
-            Text { text: "You say"; font-size: 11px; font-weight: 700; color: T.sub; }
-            Text { text: "“" + said + "”"; wrap: word-wrap; font-size: 13px; color: T.sub; }
-            Rectangle { height: 2px; }
-            Text { text: "Sondar writes"; font-size: 11px; font-weight: 700; color: T.sub; }
-            Text { text: wrote; wrap: word-wrap; font-size: 13.5px; font-weight: 600; color: T.ink; }
-        }
-    }
-
-    component StyleRow inherits Rectangle {
-        in property <string> name;
-        in property <string> what;
-        in property <string> said;
-        in property <string> wrote;
-        in property <bool> on;
-        in property <bool> last;
-        callback clicked;
-        background: ta.has-hover ? T.chiphover : transparent;
-        animate background { duration: 120ms; }
-        ta := TouchArea { clicked => { root.clicked(); } }
-        VerticalLayout { padding: 11px; padding-left: 16px; padding-right: 16px; spacing: 8px;
-            HorizontalLayout { spacing: 10px;
-                Rectangle { width: 18px; height: 18px; y: 1px; border-radius: 9px; border-width: 2px; border-color: on ? T.blue : T.sub; background: transparent;
-                    Rectangle { width: 8px; height: 8px; border-radius: 4px; background: on ? T.blue : transparent; } }
-                Text { text: name; font-size: 15px; font-weight: 700; color: T.ink; vertical-alignment: center; min-width: 64px; horizontal-stretch: 0; }
-                Text { text: what; font-size: 12.5px; color: T.sub; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-            }
-            if said != "": HorizontalLayout { spacing: 10px; padding-left: 28px;
-                Rectangle { horizontal-stretch: 1; preferred-width: 100px; min-width: 100px; border-radius: 9px; background: T.chip;
-                    VerticalLayout { padding: 8px; padding-left: 10px; spacing: 2px;
-                        Text { text: "You say"; font-size: 10.5px; font-weight: 700; color: T.sub; }
-                        Text { text: "“" + said + "”"; wrap: word-wrap; font-size: 12.5px; color: T.sub; } } }
-                VerticalLayout { alignment: center; Text { text: "→"; font-size: 16px; color: T.sub; } }
-                Rectangle { horizontal-stretch: 1; preferred-width: 100px; min-width: 100px; border-radius: 9px; background: T.chip; border-width: 1px; border-color: on ? T.blue : T.edge;
-                    VerticalLayout { padding: 8px; padding-left: 10px; spacing: 2px;
-                        Text { text: "Sondar writes"; font-size: 10.5px; font-weight: 700; color: on ? T.blue : T.sub; }
-                        Text { text: wrote; wrap: word-wrap; font-size: 12.5px; font-weight: 600; color: T.ink; } } }
-            }
-            @children
-        }
-        if !last: Rectangle { y: parent.height - 1px; height: 1px; background: T.edge; }
-    }
-
-    export component App inherits Window {
-        in property <image> logo;
-        in property <int> hover;      // 1 minimize, 2 maximize, 3 close (set by the window code)
-        in property <int> pressed;
-        in property <bool> is-max;
-        in property <[float]> bars;
-        in property <[string]> bar-labels;
-        in property <[string]> days;
-        in property <string> week-words;
-        in property <string> saved;
-        in property <string> mode;
-        in property <[Item]> recent;
-        in property <[Item]> history;
-        in property <[Item]> setup;
-        in-out property <int> page;
-        callback copy(int);
-        callback pick-style(string);
-        in property <int> glass;
-        callback set-glass(int);
-        in property <bool> cleanup-on;
-        in property <bool> words-on;
-        in property <string> groq-left;
-        in-out property <int> open-row: -1;
-        in property <string> version;
-        in property <string> dg-balance: "Checking...";
-        callback set-flag(string, bool);
-        callback open-url(string);
-        in property <[string]> words;
-        in-out property <string> draft;
-        in property <bool> copied;
-        callback add-word();
-        callback remove-word(int);
-        callback copy-link();
-        in property <[MyStyle]> my-styles;
-        in property <string> style-name;
-        in property <string> style-note;
-        in-out property <bool> making;
-        in-out property <string> editing;
-        in-out property <string> d-name;
-        in-out property <string> d-rules;
-        in property <string> style-error;
-        callback save-style();
-        callback delete-style(string);
-        in property <string> ram;
-        callback star();
-        in property <string> dg-saved;
-        in property <string> groq-saved;
-        in-out property <string> dg-draft;
-        in-out property <string> groq-draft;
-        in property <string> dg-msg;
-        in property <string> groq-msg;
-        in property <bool> dg-ok;
-        in property <bool> groq-ok;
-        callback save-key(string);
-        callback get-key(string);
-        background: transparent;
-        default-font-family: "Segoe UI";
-        Rectangle { background: T.base; }
-        VerticalLayout {
-            // the title bar: part of the same glass, no separate Windows strip
-            HorizontalLayout {
-                height: 40px; padding-left: 16px; spacing: 9px;
-                VerticalLayout { alignment: center; Image { source: root.logo; width: 20px; height: 20px; } }
-                Text { text: "Sondar"; font-size: 14px; font-weight: 700; color: T.ink; vertical-alignment: center; }
-                Rectangle {}
-                CapBtn { kind: 1; hot: root.hover == 1; down: root.pressed == 1; }
-                CapBtn { kind: root.is-max ? 3 : 2; hot: root.hover == 2; down: root.pressed == 2; }
-                CapBtn { kind: 4; hot: root.hover == 3; down: root.pressed == 3; }
-            }
-            HorizontalLayout {
-                padding: 12px; padding-top: 2px; spacing: 12px;
-                Rectangle {
-                    width: 168px; border-radius: 14px; background: T.side; border-width: 1px; border-color: T.edge;
-                    VerticalLayout {
-                        padding: 12px; spacing: 3px;
-                        Nav { label: "Home"; on: root.page == 0; clicked => { root.page = 0; } }
-                        Nav { label: "History"; on: root.page == 1; clicked => { root.page = 1; } }
-                        Nav { label: "Styles"; on: root.page == 2; clicked => { root.page = 2; } }
-                        Nav { label: "Dictionary"; on: root.page == 3; clicked => { root.page = 3; } }
-                        Nav { label: "Usage"; on: root.page == 5; clicked => { root.page = 5; } }
-                        Nav { label: "Settings"; on: root.page == 4; clicked => { root.page = 4; } }
-                        Rectangle {}
-                        Nav { label: "★  Star on GitHub"; on: false; clicked => { root.star(); } }
-                        HorizontalLayout { padding-left: 15px; Text { text: "Sondar " + root.version; font-size: 11px; color: T.sub; } }
-                    }
-                }
-                Rectangle {
-                    border-radius: 14px; background: T.main; border-width: 1px; border-color: T.edge;
-                    // Home: scrolls when the window is small, nothing is cut off
-                    if root.page == 0: hf := Flickable {
-                        content-height: hv.preferred-height;
-                        hv := VerticalLayout {
-                            width: hf.width; padding: 14px; spacing: 12px; alignment: start;
-                            Rectangle {
-                                border-radius: 14px; background: T.hero;
-                                VerticalLayout {
-                                    padding: 20px; padding-bottom: 18px; spacing: 6px;
-                                    HorizontalLayout { spacing: 8px; height: 34px;
-                                        Text { text: "Press"; font-size: 24px; font-weight: 700; color: white; vertical-alignment: center; }
-                                        VerticalLayout { alignment: center; Key { t: "Ctrl"; } }
-                                        VerticalLayout { alignment: center; Key { t: "Win"; } }
-                                        Text { text: "and talk."; font-size: 24px; font-weight: 700; color: white; vertical-alignment: center; }
-                                        Rectangle { horizontal-stretch: 1; }
-                                        if root.ram != "": VerticalLayout { alignment: center;
-                                            Rectangle { height: 26px; width: rt.preferred-width + 34px; border-radius: 13px; background: #ffffff1c;
-                                                Rectangle { x: 12px; width: 7px; height: 7px; border-radius: 3.5px; background: #45D483; }
-                                                rt := Text { x: 25px; text: "Running · " + root.ram; font-size: 11.5px; font-weight: 600; color: #ffffffd8; } } }
-                                    }
-                                    Text { text: "Press them again and Sondar pastes it, cleaned up, wherever your cursor is. You can also click the small bar at the bottom of your screen."; font-size: 13px; color: #ffffffcc; wrap: word-wrap; }
-                                    Rectangle { height: 8px; }
-                                    HorizontalLayout { spacing: 22px; alignment: start; height: 22px;
-                                        HorizontalLayout { spacing: 4px; HKey { t: "Ctrl"; } HKey { t: "Win"; }
-                                            Text { text: "  Clean"; font-size: 12.5px; font-weight: 600; color: #ffffffe0; vertical-alignment: center; } }
-                                        HorizontalLayout { spacing: 4px; HKey { t: "Ctrl"; } HKey { t: "Shift"; } HKey { t: "Win"; }
-                                            Text { text: "  " + root.style-name; font-size: 12.5px; font-weight: 600; color: #ffffffe0; vertical-alignment: center; } }
-                                        HorizontalLayout { spacing: 4px; HKey { t: "Esc"; }
-                                            Text { text: "  Cancel"; font-size: 12.5px; font-weight: 600; color: #ffffffe0; vertical-alignment: center; } }
-                                    }
-                                }
-                            }
-                            HorizontalLayout {
-                                spacing: 12px;
-                                Card {
-                                    title: "This week"; horizontal-stretch: 3; preferred-width: 100px;
-                                    HorizontalLayout { spacing: 6px; alignment: start;
-                                        Text { text: root.week-words; font-size: 22px; font-weight: 700; color: T.ink; vertical-alignment: bottom; }
-                                        Text { text: "words"; font-size: 13px; color: T.sub; vertical-alignment: bottom; }
-                                        Text { text: "   " + root.saved + " of typing saved"; font-size: 12px; color: T.sub; vertical-alignment: bottom; overflow: elide; }
-                                    }
-                                    HorizontalLayout {
-                                        spacing: 6px; height: 104px;
-                                        for h[i] in root.bars: VerticalLayout {
-                                            alignment: end; spacing: 4px;
-                                            Text { text: root.bar-labels[i]; font-size: 10.5px; font-weight: 600; horizontal-alignment: center; color: i == root.bars.length - 1 ? T.ink : T.sub; }
-                                            Rectangle { height: max(3px, 64px * h); border-radius: 4px; background: i == root.bars.length - 1 ? T.blue : T.barsoft; }
-                                            Text { text: root.days[i]; font-size: 10.5px; horizontal-alignment: center; color: i == root.bars.length - 1 ? T.ink : T.sub; font-weight: i == root.bars.length - 1 ? 700 : 400; }
-                                        }
-                                    }
-                                }
-                                Card {
-                                    title: "Writing style"; horizontal-stretch: 2; preferred-width: 100px;
-                                    Text { text: "Ctrl + Shift + Win writes in"; font-size: 12px; color: T.sub; }
-                                    Text { text: root.style-name; font-size: 22px; font-weight: 700; color: T.blue; overflow: elide; }
-                                    Text { text: root.style-note; font-size: 12.5px; color: T.sub; wrap: word-wrap; height: 52px; }
-                                    HorizontalLayout { alignment: start; Btn { label: "Change style"; clicked => { root.page = 2; } } }
-                                }
-                            }
-                            Card {
-                                title: "Recent"; action: "All history"; act => { root.page = 1; }
-                                if root.recent.length == 0: Text { text: "Nothing yet. Press Ctrl + Win anywhere and talk."; color: T.sub; }
-                                for r in root.recent: HorizontalLayout { spacing: 12px; height: 24px;
-                                    Text { text: r.when; width: 92px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                    Text { text: r.text; font-size: 13.5px; color: T.ink; overflow: elide; vertical-alignment: center; horizontal-stretch: 1; }
-                                }
-                            }
-                        }
-                    }
-                    // History
-                    if root.page == 1: VerticalLayout {
-                        padding: 14px; spacing: 10px;
-                        Text { text: "History"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Kept on this PC only."; color: T.sub; }
-                        f := Flickable {
-                            content-height: col.preferred-height;
-                            col := VerticalLayout {
-                                width: f.width - 4px; spacing: 0px; alignment: start;
-                                if root.history.length == 0: Text { text: "Nothing yet. Press Ctrl + Win anywhere and talk."; color: T.sub; }
-                                for h[i] in root.history: VerticalLayout {
-                                    if i > 0: Rectangle { height: 1px; background: T.edge; }
-                                    HorizontalLayout { padding-top: 10px; padding-bottom: 10px; padding-right: 4px; spacing: 12px;
-                                        Text { text: h.when; width: 96px; color: T.sub; font-size: 12px; font-weight: 600; }
-                                        VerticalLayout { spacing: 4px; horizontal-stretch: 1;
-                                            Text {
-                                                text: i == root.open-row ? h.text : h.short; font-size: 13.5px; color: T.ink; wrap: word-wrap;
-                                                TouchArea { mouse-cursor: pointer; clicked => { root.open-row = i == root.open-row ? -1 : i; } }
-                                            }
-                                            if h.long: Text {
-                                                text: i == root.open-row ? "Show less" : "Show all";
-                                                font-size: 12px; font-weight: 600; color: T.blue;
-                                                TouchArea { mouse-cursor: pointer; clicked => { root.open-row = i == root.open-row ? -1 : i; } }
-                                            }
-                                        }
-                                        VerticalLayout { alignment: start; Btn { label: "Copy"; clicked => { root.copy(i); } } }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Usage
-                    if root.page == 5: VerticalLayout {
-                        padding: 14px; spacing: 12px; alignment: start;
-                        Text { text: "Usage"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Card {
-                            title: "This week and today";
-                            HorizontalLayout { spacing: 10px; height: 24px;
-                                Text { text: "This week"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                Text { text: root.week-words + " words, " + root.saved + " of typing saved"; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; }
-                            }
-                            HorizontalLayout { spacing: 10px; height: 24px;
-                                Text { text: "Groq today"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                Text { text: root.groq-left; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                            }
-                            HorizontalLayout { spacing: 10px; height: 28px;
-                                Text { text: "Deepgram credit"; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                Text { text: root.dg-balance; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                                VerticalLayout { alignment: center; Btn { label: "Open"; clicked => { root.open-url("https://console.deepgram.com/"); } } }
-                            }
-                        }
-                    }
-                    // Settings
-                    if root.page == 4: sf := Flickable {
-                        content-height: sv.preferred-height;
-                        sv := VerticalLayout { width: sf.width;
-                        padding: 14px; spacing: 12px; alignment: start;
-                        Text { text: "Settings"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Card {
-                            title: "Keys";
-                            Text { text: "Sondar uses your own keys. They are saved only on this PC."; color: T.sub; font-size: 12.5px; wrap: word-wrap; }
-                            KeyBox { name: "Deepgram"; what: "Turns your voice into text. A new account gets free credit, enough for many hours of talking.";
-                                saved: root.dg-saved; msg: root.dg-msg; ok: root.dg-ok; draft <=> root.dg-draft;
-                                save => { root.save-key("deepgram"); } get => { root.get-key("deepgram"); } }
-                            Rectangle { height: 1px; background: T.edge; }
-                            KeyBox { name: "Groq"; what: "Cleans up what you say and writes every style. Free to get, and needed for Sondar to work well.";
-                                saved: root.groq-saved; msg: root.groq-msg; ok: root.groq-ok; draft <=> root.groq-draft;
-                                save => { root.save-key("groq"); } get => { root.get-key("groq"); } }
-                        }
-                        Card {
-                            title: "How Sondar behaves";
-                            Switch { label: "Clean up what I say"; what: "Ctrl + Win removes fillers and fixes mistakes. Off: your words go out exactly as heard. Styles always clean up.";
-                                on: root.cleanup-on; flipped(v) => { root.set-flag("cleanup", v); } }
-                            Switch { label: "Show words in the pill"; what: "Your words appear in the pill as you speak. Off: only the moving bars.";
-                                on: root.words-on; flipped(v) => { root.set-flag("pill_words", v); } }
-                        }
-                        Card {
-                            title: "Look";
-                            Text { text: "How much of what is behind Sondar shows through"; color: T.sub; font-size: 12.5px; }
-                            HorizontalLayout { spacing: 8px; alignment: start;
-                                for g[i] in ["Clear", "Light", "Balanced", "Frosted"]: Rectangle {
-                                    width: 104px; height: 36px; border-radius: 9px;
-                                    background: root.glass == i ? T.blue : (ga.has-hover ? T.chiphover : T.chip);
-                                    ga := TouchArea { clicked => { root.set-glass(i); } }
-                                    Text { text: g; font-weight: 700; color: root.glass == i ? #ffffff : T.ink; }
-                                }
-                            }
-                            Text { text: "Light or dark follows Windows."; color: T.sub; font-size: 11.5px; }
-                        }
-                        Card {
-                            title: "Setup";
-                            for s in root.setup: HorizontalLayout { spacing: 10px; height: 24px;
-                                Text { text: s.when; width: 120px; color: T.sub; font-size: 12px; vertical-alignment: center; }
-                                Text { text: s.text; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; }
-                            }
-                        }
-                        Card {
-                            title: "About";
-                            HorizontalLayout { spacing: 10px; height: 30px;
-                                VerticalLayout { alignment: center; horizontal-stretch: 1;
-                                    Text { text: "Sondar " + root.version; font-size: 14px; font-weight: 700; color: T.ink; }
-                                    Text { text: "Free and open source, MIT licence"; font-size: 12px; color: T.sub; } }
-                            }
-                            Rectangle { height: 1px; background: T.edge; }
-                            HorizontalLayout { spacing: 10px; height: 30px;
-                                Text { text: "Made by Utkarsh Tiwari"; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                                VerticalLayout { alignment: center; Btn { label: "GitHub"; clicked => { root.open-url("https://github.com/utkarshalpha"); } } }
-                            }
-                            HorizontalLayout { spacing: 10px; height: 30px;
-                                Text { text: "Something not working?"; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                                VerticalLayout { alignment: center; Btn { label: "Report it"; clicked => { root.open-url("https://github.com/utkarshalpha/sondar/issues"); } } }
-                            }
-                            HorizontalLayout { spacing: 10px; height: 30px;
-                                Text { text: "Share Sondar with a friend"; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; }
-                                VerticalLayout { alignment: center; Btn { label: root.copied ? "Copied" : "Copy link"; clicked => { root.copy-link(); } } }
-                            }
-                        }
-                    }
-                    }
-                    // Styles
-                    if root.page == 2: stf := Flickable {
-                        content-height: stv.preferred-height;
-                        stv := VerticalLayout { width: stf.width;
-                        padding: 14px; spacing: 12px; alignment: start;
-                        Text { text: "Styles"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Ctrl + Win cleans up what you say, in the language you spoke. Ctrl + Shift + Win also writes it in the style you pick."; color: T.sub; }
-                        Rectangle { border-radius: 12px; background: T.card; border-width: 1px; border-color: T.edge; clip: true;
-                            VerticalLayout {
-                                StyleRow { name: "Formal"; on: root.mode == "formal"; clicked => { root.pick-style("formal"); }
-                                    what: "For work. Calm, clear English, even when you are angry or speak Hindi.";
-                                    said: "yaar report abhi tak nahi aayi, teen baar bola, kal subah tak chahiye";
-                                    wrote: "I haven't received the report yet. I've asked three times now, so could you please send it by tomorrow morning?"; }
-                                StyleRow { name: "Prompt"; on: root.mode == "prompt"; clicked => { root.pick-style("prompt"); }
-                                    what: "For AI agents. A clear task they get right the first time.";
-                                    said: "login pe error aa raha hai, shayad token expire ho raha hai, abhi code mat badlo";
-                                    wrote: "Signing in shows an error. I suspect the token is expiring. Investigate and tell me what you find, and don't change any code yet."; }
-                                for st in root.my-styles: StyleRow { name: st.name; what: st.rules; on: root.mode == "u:" + st.name; clicked => { root.pick-style("u:" + st.name); }
-                                    HorizontalLayout { padding-left: 28px; spacing: 6px; alignment: start;
-                                        Btn { label: "Edit"; clicked => { root.d-name = st.name; root.d-rules = st.rules; root.editing = st.name; root.making = true; } }
-                                        Btn { label: "Delete"; clicked => { root.delete-style(st.name); } }
-                                    }
-                                }
-                                if !root.making: Rectangle { height: 50px; background: mk.has-hover ? T.chiphover : transparent;
-                                    mk := TouchArea { clicked => { root.d-name = ""; root.d-rules = ""; root.editing = ""; root.making = true; } }
-                                    HorizontalLayout { padding-left: 16px; spacing: 10px; alignment: start;
-                                        Text { text: "+"; width: 18px; horizontal-alignment: center; font-size: 19px; font-weight: 700; color: T.blue; vertical-alignment: center; }
-                                        Text { text: "Create your own style"; font-size: 14px; font-weight: 700; color: T.blue; vertical-alignment: center; }
-                                        Text { text: "Give it a name and say how it should sound."; font-size: 12.5px; color: T.sub; vertical-alignment: center; }
-                                    }
-                                }
-                                if root.making: VerticalLayout { padding: 14px; padding-left: 16px; padding-right: 16px; spacing: 8px;
-                                    Text { text: root.editing == "" ? "New style" : "Edit " + root.editing; font-size: 15px; font-weight: 700; color: T.ink; }
-                                    Rectangle { height: 36px; border-radius: 9px; background: T.chip; border-width: nm.has-focus ? 2px : 1px; border-color: nm.has-focus ? T.blue : T.edge;
-                                        TouchArea { clicked => { nm.focus(); } }
-                                        nm := TextInput { x: 12px; width: parent.width - 24px; height: parent.height; vertical-alignment: center; single-line: true; text <=> root.d-name; font-size: 13px; color: T.ink; }
-                                        if root.d-name == "": Text { x: 13px; width: parent.width - 26px; height: parent.height; vertical-alignment: center; overflow: elide; text: "Name, like LinkedIn or Client email"; color: T.sub; font-size: 13px; }
-                                    }
-                                    Rectangle { height: 76px; border-radius: 9px; background: T.chip; border-width: ru.has-focus ? 2px : 1px; border-color: ru.has-focus ? T.blue : T.edge;
-                                        TouchArea { clicked => { ru.focus(); } }
-                                        ru := TextInput { x: 12px; y: 9px; width: parent.width - 24px; height: parent.height - 18px; single-line: false; wrap: word-wrap; text <=> root.d-rules; font-size: 13px; color: T.ink; }
-                                        if root.d-rules == "": Text { x: 13px; y: 9px; width: parent.width - 26px; wrap: word-wrap; text: "How it should sound. Like: short, friendly LinkedIn posts, no emojis, end with a question."; color: T.sub; font-size: 13px; }
-                                    }
-                                    HorizontalLayout { spacing: 8px;
-                                        Text { text: root.style-error; font-size: 12px; color: #E5484D; vertical-alignment: center; horizontal-stretch: 1; }
-                                        Btn { label: "Cancel"; clicked => { root.making = false; } }
-                                        Btn { label: "Save style"; primary: true; clicked => { root.save-style(); } }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    }
-                    // Dictionary
-                    if root.page == 3: VerticalLayout {
-                        padding: 14px; spacing: 12px; alignment: start;
-                        Text { text: "Dictionary"; font-size: 24px; font-weight: 700; color: T.ink; }
-                        Text { text: "Words Sondar gets wrong, like names. Add them once and they are spelled right every time."; color: T.sub; }
-                        Card {
-                            HorizontalLayout { spacing: 8px; height: 40px;
-                                Rectangle { border-radius: 9px; background: T.chip; border-width: inp.has-focus ? 2px : 1px; border-color: inp.has-focus ? T.blue : T.edge;
-                                    TouchArea { clicked => { inp.focus(); } }
-                                    inp := TextInput { x: 12px; width: parent.width - 24px; height: parent.height; vertical-alignment: center; single-line: true;
-                                        text <=> root.draft; font-size: 14px; color: T.ink; accepted => { root.add-word(); } }
-                                    if root.draft == "": Text { x: 13px; height: parent.height; vertical-alignment: center; text: "Add a name, brand or product"; color: T.sub; }
-                                }
-                                Rectangle { width: 96px; border-radius: 9px; background: root.draft == "" ? T.chip : (ab.has-hover ? #2559D9 : T.blue);
-                                    ab := TouchArea { clicked => { root.add-word(); } }
-                                    Text { text: "Add"; color: root.draft == "" ? T.sub : #ffffff; font-weight: 700; } }
-                            }
-                        }
-                        Card {
-                            title: "Your words";
-                            if root.words.length == 0: Text { text: "No words yet. Add the ones Sondar gets wrong."; color: T.sub; }
-                            for w[i] in root.words: HorizontalLayout { spacing: 10px; height: 30px;
-                                Text { text: w; font-size: 14px; font-weight: 600; color: T.ink; vertical-alignment: center; }
-                                VerticalLayout { alignment: center; Btn { label: "Remove"; clicked => { root.remove-word(i); } } }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    drop(win);
+    window::run();
 }
 
-/// One pixel in Windows' own order (blue, green, red, alpha, premultiplied), so the renderer draws straight
-/// into the buffer Windows shows: one copy of the window in memory instead of two.
-#[repr(transparent)]
-#[derive(Clone, Copy, Default)]
-struct Bgra(u32);
-impl TargetPixel for Bgra {
-    fn blend(&mut self, c: PremultipliedRgbaColor) {
-        let a = 255 - c.alpha as u32;
-        let p = self.0;
-        let ch = |sh: u32, v: u8| ((((p >> sh) & 0xff) * a / 255 + v as u32).min(255)) << sh;
-        self.0 = ch(24, c.alpha) | ch(16, c.red) | ch(8, c.green) | ch(0, c.blue);
-    }
-    fn from_rgb(r: u8, g: u8, b: u8) -> Self {
-        Bgra(0xff00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32)
-    }
-    fn background() -> Self {
-        Bgra(0)
-    }
-}
-
-struct Plat(Rc<MinimalSoftwareWindow>);
-impl Platform for Plat {
-    fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        Ok(self.0.clone())
-    }
-}
-
-struct State {
-    win: Rc<MinimalSoftwareWindow>,
-    app: App,
-    buf: Vec<Bgra>,
-    w: u32,
-    h: u32,
-    scale: f32,
-    hover: i32,
-    pressed: i32,
-}
-thread_local!(static ST: RefCell<Option<State>> = const { RefCell::new(None) });
-
-const BAR: f32 = 40.0; // title bar height, logical px (matches the layout above)
-const BTN: f32 = 46.0; // caption button width
-const WM_MOUSELEAVE: u32 = 0x02A3;
-const WM_NCMOUSELEAVE: u32 = 0x02A2;
-const TME_NONCLIENT: u32 = 0x10;
-
-fn lo(l: LPARAM) -> i32 { (l & 0xffff) as i16 as i32 }
-fn hi(l: LPARAM) -> i32 { ((l >> 16) & 0xffff) as i16 as i32 }
-fn btn_of(ht: usize) -> i32 { match ht as u32 { HTMINBUTTON => 1, HTMAXBUTTON => 2, HTCLOSE => 3, _ => 0 } }
-fn redraw(hwnd: HWND) { unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); } }
-
-fn set_hover(hwnd: HWND, h: i32) {
-    ST.with(|s| if let Some(s) = s.borrow_mut().as_mut() {
-        if s.hover != h { s.hover = h; s.app.set_hover(h); redraw(hwnd); }
+/// Draws the dashboard without showing it: `steps` as window.rs plays them, and "page 4". Pictures go into `out`.
+pub fn shots(steps: &str, out: &Path) {
+    window::PRETEND.set(Some(Default::default()));
+    let Some((app, canvas)) = window::load(App::new) else { return };
+    start(&app);
+    let win = Win::new(Ui::Main(app.clone_strong()), canvas, None);
+    win.ui.t().set_dark(true);
+    let _ = std::fs::create_dir_all(out);
+    window::play(&win, steps, out, |what, rest| match what {
+        "page" => app.invoke_open(rest.parse().unwrap_or(0)),
+        _ => println!("unknown step: {what} {rest}"),
     });
 }
-fn set_pressed(hwnd: HWND, p: i32) {
-    ST.with(|s| if let Some(s) = s.borrow_mut().as_mut() { s.pressed = p; s.app.set_pressed(p); });
-    redraw(hwnd);
+
+/// The page, for everything a button does.
+fn page<R: Default>(f: impl FnOnce(&App) -> R) -> R {
+    window::app().map(|a| f(&a)).unwrap_or_default()
 }
-fn pointer(hwnd: HWND, ev: impl FnOnce(LogicalPosition) -> WindowEvent, x: i32, y: i32) {
-    ST.with(|s| if let Some(s) = s.borrow().as_ref() {
-        s.win.window().dispatch_event(ev(LogicalPosition::new(x as f32 / s.scale, y as f32 / s.scale)));
+
+fn start(app: &App) {
+    app.set_logo(window::logo());
+    app.set_version(env!("CARGO_PKG_VERSION").into());
+    app.on_copy(|row| page(|a| a.get_history().row_data(row as usize).is_some_and(|it| window::copy(&it.text))));
+    app.on_clear_history(|| {
+        let all = history::clear();
+        page(fill);
+        all
     });
-    redraw(hwnd);
-}
-
-/// Windows dark or light, as set in Settings > Personalization > Colors (apps).
-pub(crate) fn system_dark() -> bool {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    let val = wide("AppsUseLightTheme");
-    let (mut v, mut n) = (1u32, 4u32);
-    unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), val.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut v as *mut _ as _, &mut n) };
-    v == 0
-}
-fn apply_theme(hwnd: HWND) {
-    let dark = system_dark();
-    ST.with(|s| if let Some(s) = s.borrow().as_ref() { let t = s.app.global::<T>(); t.set_dark(dark); t.set_glass(glass_level()); });
-    let d: BOOL = dark as BOOL;
-    unsafe {
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &d as *const _ as _, 4);
-        set_glass(hwnd);
-    }
-    redraw(hwnd);
-}
-
-unsafe fn hit_test(hwnd: HWND, lp: LPARAM) -> u32 {
-    let scale = ST.with(|s| s.borrow().as_ref().map(|s| s.scale).unwrap_or(1.0));
-    let mut p = POINT { x: lo(lp), y: hi(lp) };
-    ScreenToClient(hwnd, &mut p);
-    let mut r: RECT = std::mem::zeroed();
-    GetClientRect(hwnd, &mut r);
-    let (w, h) = (r.right, r.bottom);
-    if IsZoomed(hwnd) == 0 {
-        let e = (6.0 * scale) as i32;
-        let (l, rt, t, b) = (p.x < e, p.x >= w - e, p.y < e, p.y >= h - e);
-        match (t, b, l, rt) {
-            (true, _, true, _) => return HTTOPLEFT,
-            (true, _, _, true) => return HTTOPRIGHT,
-            (_, true, true, _) => return HTBOTTOMLEFT,
-            (_, true, _, true) => return HTBOTTOMRIGHT,
-            (true, ..) => return HTTOP,
-            (_, true, ..) => return HTBOTTOM,
-            (_, _, true, _) => return HTLEFT,
-            (_, _, _, true) => return HTRIGHT,
-            _ => {}
+    app.on_pick_style(|mode| {
+        saved(util::save_setting("mode", json!(mode.as_str())));
+        page(show_styles);
+    });
+    app.on_save_style(|| page(save_style));
+    app.on_delete_style(|name: SharedString| page(|a| delete_style(a, &name)));
+    app.on_add_word(|| page(add_words));
+    app.on_remove_word(|row| page(|a| remove_word(a, row as usize)));
+    app.on_undo_word(|| page(undo_word));
+    app.on_save_key(|which| page(|a| save_key(a, which == "deepgram")));
+    app.on_set_text(|name: SharedString, value: SharedString| {
+        saved(util::save_setting(&name, json!(value.as_str())));
+        page(show_settings);
+    });
+    app.on_set_flag(|name: SharedString, on| {
+        saved(if name == "with windows" { install::start_with_windows(on) } else { util::save_setting(&name, json!(on)) });
+        page(show_settings);
+    });
+    app.on_set_glass(|level| {
+        if saved(util::save_setting("glass", json!(level))) {
+            page(|a| a.global::<T>().set_glass(level));
         }
+    });
+    app.on_go(|what| window::go(what.into()));
+    app.on_copy_link(|| window::copy(PAGE));
+    app.on_licences(licences);
+    app.on_start_sondar(start_sondar);
+    app.on_see_balance(|| page(see_balance));
+    fill(app);
+    if app.get_dg_saved().is_empty() {
+        app.invoke_open(SETTINGS); // the first time: straight to the keys
     }
-    if p.y < (BAR * scale) as i32 {
-        let bw = (BTN * scale) as i32;
-        if p.x >= w - bw { HTCLOSE } else if p.x >= w - 2 * bw { HTMAXBUTTON } else if p.x >= w - 3 * bw { HTMINBUTTON } else { HTCAPTION }
+}
+
+/// Nothing you change may be lost without a word.
+fn saved(yes: bool) -> bool {
+    page(|a| a.set_trouble(if yes { "" } else { "That could not be saved. Another program may be using the file. Try again." }.into()));
+    yes
+}
+
+// ------------------------------------------------------------------ keeping it true
+
+thread_local! {
+    /// when Sondar's files were last written, and the day, as shown on the page
+    static SHOWN: Cell<([Option<SystemTime>; 5], i64)> = const { Cell::new(([None; 5], 0)) };
+    /// the newest dictation on the page
+    static NEWEST: RefCell<Option<Entry>> = const { RefCell::new(None) };
+}
+
+fn state() -> ([Option<SystemTime>; 5], i64) {
+    let written = |f| std::fs::metadata(util::home().join(f)).and_then(|m| m.modified()).ok();
+    (["recent dictations.txt", "usage.json", "settings.json", "groq-usage.json", "keys.json"].map(written), history::today())
+}
+
+/// Every two seconds: you may have dictated something since.
+fn look() {
+    page(|a| if SHOWN.get() == state() { show_memory(a) } else { fill(a) });
+}
+
+/// Everything on every page, from Sondar's own files. What you are writing right now stays as it is.
+fn fill(app: &App) {
+    SHOWN.set(state());
+    let damaged: Vec<_> = [("settings.json", "settings"), ("keys.json", "keys")].iter().filter(|(file, _)| util::damaged(file)).map(|(_, what)| *what).collect();
+    app.set_damaged(match damaged.as_slice() {
+        [] => String::new(),
+        what => format!("The file with your {} is damaged, so Sondar starts fresh. The old file stays in {}.", what.join(" and "), util::home().display()),
+    }.into());
+    show_history(app);
+    show_styles(app);
+    show_words(app);
+    show_settings(app);
+    show_groq(app);
+    show_memory(app);
+}
+
+/// A new list only when something in it is new: so the page stays where it is.
+fn list<M: Clone + PartialEq + 'static>(now: ModelRc<M>, new: Vec<M>) -> ModelRc<M> {
+    if now.iter().eq(new.iter().cloned()) {
+        now
     } else {
-        HTCLIENT
+        ModelRc::new(VecModel::from(new))
     }
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
-        // no Windows title bar or border: the whole window is ours to draw
-        WM_GETMINMAXINFO => {
-            let sc = ST.with(|s| s.borrow().as_ref().map(|s| s.scale).unwrap_or(1.0));
-            let mm = &mut *(lp as *mut MINMAXINFO);
-            mm.ptMinTrackSize = POINT { x: (880.0 * sc) as i32, y: (600.0 * sc) as i32 };
-            0
-        }
-        WM_NCCALCSIZE if wp != 0 => {
-            if IsZoomed(hwnd) != 0 {
-                let p = &mut *(lp as *mut NCCALCSIZE_PARAMS);
-                let dpi = GetDpiForWindow(hwnd);
-                let pad = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
-                let fx = GetSystemMetricsForDpi(SM_CXFRAME, dpi) + pad;
-                let fy = GetSystemMetricsForDpi(SM_CYFRAME, dpi) + pad;
-                p.rgrc[0].left += fx; p.rgrc[0].right -= fx; p.rgrc[0].top += fy; p.rgrc[0].bottom -= fy;
-            }
-            0
-        }
-        WM_NCHITTEST => hit_test(hwnd, lp) as LRESULT,
-        WM_ERASEBKGND => 1,
-        // always "active" to Windows: the blur never turns into flat grey when you click elsewhere
-        WM_NCACTIVATE => DefWindowProcW(hwnd, msg, 1, -1),
-        WM_SETTINGCHANGE => { apply_theme(hwnd); DefWindowProcW(hwnd, msg, wp, lp) }
-        WM_SIZE => {
-            let (w, h) = ((lp & 0xffff) as u32, ((lp >> 16) & 0xffff) as u32);
-            let zoomed = IsZoomed(hwnd) != 0;
-            ST.with(|s| if let Some(s) = s.borrow_mut().as_mut() {
-                s.app.set_is_max(zoomed);
-                if w > 0 && h > 0 && (w, h) != (s.w, s.h) {
-                    s.w = w; s.h = h;
-                    s.buf = vec![Bgra(0); (w * h) as usize];
-                    s.buf.shrink_to_fit();
-                    s.win.window().set_size(PhysicalSize::new(w, h));
-                    s.win.request_redraw();
-                }
-            });
-            redraw(hwnd);
-            0
-        }
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            ST.with(|s| if let Some(s) = s.borrow_mut().as_mut() {
-                slint::platform::update_timers_and_animations();
-                let (w, buf) = (s.w as usize, &mut s.buf);
-                s.win.draw_if_needed(|r| { buf.fill(Bgra(0)); r.render(buf.as_mut_slice(), w); });
-                let mut bmi: BITMAPINFO = std::mem::zeroed();
-                bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
-                bmi.bmiHeader.biWidth = s.w as i32;
-                bmi.bmiHeader.biHeight = -(s.h as i32);
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                SetDIBitsToDevice(hdc, 0, 0, s.w, s.h, 0, 0, 0, s.h, s.buf.as_ptr() as _, &bmi, DIB_RGB_COLORS);
-                if s.win.has_active_animations() { InvalidateRect(hwnd, std::ptr::null(), 0); }
-            });
-            EndPaint(hwnd, &ps);
-            0
-        }
-        // our own minimize / maximize / close: Windows says the mouse is over them; we draw and act
-        WM_NCMOUSEMOVE => {
-            set_hover(hwnd, btn_of(wp));
-            ST.with(|s| if let Some(s) = s.borrow().as_ref() { s.win.window().dispatch_event(WindowEvent::PointerExited); });
-            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE | TME_NONCLIENT, hwndTrack: hwnd, dwHoverTime: 0 };
-            TrackMouseEvent(&mut tme);
-            DefWindowProcW(hwnd, msg, wp, lp)
-        }
-        WM_NCMOUSELEAVE => { set_hover(hwnd, 0); set_pressed(hwnd, 0); 0 }
-        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if btn_of(wp) != 0 => { set_pressed(hwnd, btn_of(wp)); 0 }
-        WM_NCLBUTTONUP if btn_of(wp) != 0 => {
-            let was = ST.with(|s| s.borrow().as_ref().map(|s| s.pressed).unwrap_or(0));
-            set_pressed(hwnd, 0);
-            if was == btn_of(wp) {
-                match was {
-                    1 => { ShowWindow(hwnd, SW_MINIMIZE); }
-                    2 => { ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE }); }
-                    _ => { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
-                }
-            }
-            0
-        }
-        WM_MOUSEMOVE => {
-            set_hover(hwnd, 0);
-            pointer(hwnd, |p| WindowEvent::PointerMoved { position: p }, lo(lp), hi(lp));
-            let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-            TrackMouseEvent(&mut tme);
-            0
-        }
-        WM_LBUTTONDOWN => { pointer(hwnd, |p| WindowEvent::PointerPressed { position: p, button: PointerEventButton::Left }, lo(lp), hi(lp)); 0 }
-        WM_LBUTTONUP => { pointer(hwnd, |p| WindowEvent::PointerReleased { position: p, button: PointerEventButton::Left }, lo(lp), hi(lp)); 0 }
-        WM_MOUSEWHEEL => {
-            let mut p = POINT { x: lo(lp), y: hi(lp) };
-            ScreenToClient(hwnd, &mut p);
-            let dy = ((wp >> 16) & 0xffff) as i16 as f32 / 120.0 * 60.0;
-            pointer(hwnd, |pos| WindowEvent::PointerScrolled { position: pos, delta_x: 0.0, delta_y: dy }, p.x, p.y);
-            0
-        }
-        WM_MOUSELEAVE => {
-            ST.with(|s| if let Some(s) = s.borrow().as_ref() { s.win.window().dispatch_event(WindowEvent::PointerExited); });
-            redraw(hwnd);
-            0
-        }
-        WM_KEYDOWN if wp == 0x1B => { PostMessageW(hwnd, WM_CLOSE, 0, 0); 0 } // Esc closes
-        WM_KEYDOWN if matches!(wp, 0x23 | 0x24 | 0x25 | 0x27 | 0x2E) => {
-            use slint::platform::Key;
-            let k = match wp { 0x23 => Key::End, 0x24 => Key::Home, 0x25 => Key::LeftArrow, 0x27 => Key::RightArrow, _ => Key::Delete };
-            send_key(hwnd, k.into());
-            0
-        }
-        WM_CHAR => {
-            use slint::platform::Key;
-            match wp as u32 {
-                8 => send_key(hwnd, Key::Backspace.into()),
-                13 => send_key(hwnd, Key::Return.into()),
-                0x16 => {
-                    // Ctrl+V: the clipboard's text, on one line
-                    if let Some(v) = crate::paste::get_text() {
-                        let t = String::from_utf16_lossy(&v[..v.len().saturating_sub(1)]).replace(['\r', '\n'], " ");
-                        send_key(hwnd, t.into());
-                    }
-                }
-                c if c >= 32 => if let Some(ch) = char::from_u32(c) { send_key(hwnd, ch.to_string().into()); },
-                _ => {}
-            }
-            0
-        }
-        WM_TIMER => { DestroyWindow(hwnd); 0 }
-        WM_DESTROY => { PostQuitMessage(0); 0 }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
-    }
-}
+// ------------------------------------------------------------------ history and this week
 
-fn send_key(hwnd: HWND, t: SharedString) {
-    ST.with(|s| if let Some(s) = s.borrow().as_ref() {
-        s.win.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
-        s.win.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+fn show_history(app: &App) {
+    let all = history::load();
+    app.set_history_held(all.is_err());
+    let Ok(all) = all else {
+        SHOWN.take(); // what is on the page stays, and in two seconds it looks again
+        return;
+    };
+    app.set_waiting(crate::tape::waiting().len() as i32);
+    let today = history::today();
+    let newest = all.first().cloned();
+    // rows you have opened stay open when new ones come in above them
+    if let Some(moved) = NEWEST.replace(newest).and_then(|old| all.iter().position(|e| *e == old)) {
+        let to = |row: i32| if row < 0 { row } else { row + moved as i32 };
+        app.set_open_row(to(app.get_open_row()));
+        app.set_copied_row(to(app.get_copied_row()));
+        app.set_at_row(to(app.get_at_row()));
+    } else {
+        app.set_open_row(-1);
+        app.set_copied_row(-1);
+        app.set_at_row(0);
+    }
+    let items = all.iter().map(|e| {
+        let start = beginning(&e.text);
+        let long = start.is_some() || e.note.chars().count() > 80; // of a long note only the beginning shows
+        Item { when: when(e, today).into(), long, short: start.unwrap_or_else(|| e.text.clone()).into(), text: e.text.as_str().into(), note: note(&e.note).into() }
     });
-    redraw(hwnd);
+    app.set_history(list(app.get_history(), items.collect()));
+    let one_line = |e: &Entry| e.text.split_whitespace().take(40).collect::<Vec<_>>().join(" ");
+    let recent = all.iter().take(3).map(|e| Item { when: when(e, today).into(), short: one_line(e).into(), ..Default::default() });
+    app.set_recent(list(app.get_recent(), recent.collect()));
+
+    let week = history::week(&all);
+    let (sum, top) = (week.iter().sum::<usize>(), week.iter().copied().max().unwrap_or(0).max(1));
+    app.set_bars(list(app.get_bars(), week.iter().map(|&n| n as f32 / top as f32).collect()));
+    app.set_bar_labels(list(app.get_bar_labels(), week.iter().map(|&n| brief(n).into()).collect()));
+    let days = (0..7).map(|i| if i == 6 { "Today" } else { weekday(today - 6 + i) }.into());
+    app.set_days(list(app.get_days(), days.collect()));
+    app.set_week(format!("{} {}", grouped(sum), if sum == 1 { "word" } else { "words" }).into());
+    app.set_week_words(grouped(sum).into());
+    app.set_saved(typing_saved(sum).into());
+    app.set_month(spoken(history::this_month()).into());
 }
 
-/// The first lines of a long dictation, cut after a whole word.
-fn short(t: &str) -> String {
-    if t.chars().count() <= 230 { return t.to_string(); }
-    let head: String = t.chars().take(220).collect();
-    let cut = head.rfind(' ').unwrap_or(head.len());
-    format!("{}…", head[..cut].trim_end_matches([',', '.', ' ']))
+fn weekday(day: i64) -> &'static str {
+    ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"][day.rem_euclid(7) as usize] // day 0, 1 January 1970, was a Thursday
 }
 
-fn word_model(w: Vec<String>) -> slint::ModelRc<SharedString> {
-    slint::ModelRc::new(slint::VecModel::from(w.into_iter().map(SharedString::from).collect::<Vec<_>>()))
+fn when(e: &Entry, today: i64) -> String {
+    let (y, m, d) = history::date(e.day);
+    match today - e.day {
+        0 => e.time.clone(),
+        1 => format!("Yesterday {}", e.time),
+        2..=6 => format!("{} {}", weekday(e.day), e.time),
+        _ if y == history::date(today).0 => format!("{d} {} {}", history::MONTHS[m as usize - 1], e.time),
+        _ => format!("{d} {} {y}", history::MONTHS[m as usize - 1]),
+    }
 }
 
-static HWND_MAIN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-
-fn glass_level() -> i32 {
-    crate::util::load_json("settings.json")["glass"].as_i64().unwrap_or(2).clamp(0, 3) as i32
+/// How the history file says it, in words for the page.
+fn note(n: &str) -> String {
+    match n {
+        "cancelled" => "Cancelled, so it was not pasted.".into(),
+        "from a saved recording" => "Written later, from a saved recording.".into(),
+        n => n.chars().take(1).flat_map(char::to_uppercase).chain(n.chars().skip(1)).collect(),
+    }
 }
 
-/// Windows 11's own Acrylic blurs whatever is behind the window (any app). It stays while Sondar is not
-/// focused because the window always reports itself active (WM_NCACTIVATE). How strong the glass looks is
-/// our tint on top (T.glass): Clear, Light, Balanced or Frosted. (The older accent trick draws plain black
-/// on new Windows builds, so it is not used.)
-unsafe fn set_glass(hwnd: HWND) {
-    let backdrop: i32 = 3;
-    DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE as u32, &backdrop as *const _ as _, 4);
+/// The first lines of a long dictation, cut after a whole word. None: it is short enough to show all of it.
+fn beginning(t: &str) -> Option<String> {
+    let lines = t.lines().take(4).collect::<Vec<_>>().join("\n");
+    if t.chars().count() <= 230 && t.lines().count() <= 4 {
+        return None;
+    }
+    let head: String = lines.chars().take(220).collect();
+    let end = if head.len() == lines.len() { head.len() } else { head.rfind(char::is_whitespace).unwrap_or(head.len()) };
+    Some(format!("{}…", head[..end].trim_end_matches([',', '.', ':', ' ', '\n'])))
 }
 
-fn items(v: Vec<(String, String)>) -> slint::ModelRc<Item> {
-    slint::ModelRc::new(slint::VecModel::from(v.into_iter().map(|(w, t)| Item { long: t.chars().count() > 230, short: short(&t).into(), when: w.into(), text: t.into() }).collect::<Vec<_>>()))
-}
-
-fn num(n: usize) -> String {
-    let s = n.to_string();
+/// 3214 -> "3,214"
+fn grouped(n: usize) -> String {
+    let digits = n.to_string();
     let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 { out.push(','); }
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
         out.push(c);
     }
     out
 }
 
-/// Fills the dashboard from the history file and settings: everything shown is real.
-/// Today's free Groq uses, from the last answer Groq gave (no extra request).
-fn groq_left() -> String {
-    let u = crate::util::load_json("groq-usage.json");
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let at = u["at"].as_u64().unwrap_or(0);
-    let (left, limit) = (u["left"].as_i64().unwrap_or(-1), u["limit"].as_i64().unwrap_or(-1));
-    if at == 0 || now.saturating_sub(at) > 86_400 || left < 0 || limit <= 0 {
-        return "Not used yet today".into();
+/// Over a bar: "", "412", "1.2k"
+fn brief(n: usize) -> String {
+    match n {
+        0 => String::new(),
+        1..=999 => n.to_string(),
+        _ => format!("{:.1}k", n as f32 / 1000.0),
     }
-    let main = u["model"].as_str().unwrap_or("").contains("120b");
-    format!("{left} of {limit} free clean-ups left{}", if main { "" } else { " on the backup model" })
 }
 
-/// The styles on both pages: the one in use, its line, and the user's own.
+fn hours(minutes: u64) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m} min"),
+        (h, 0) => format!("{h} h"),
+        (h, m) => format!("{h} h {m} min"),
+    }
+}
+
+/// People type about 40 words a minute and speak about 150.
+fn typing_saved(words: usize) -> String {
+    match (words as f32 / 40.0 - words as f32 / 150.0).round() as u64 {
+        0 => String::new(),
+        m => format!("{} of typing saved", hours(m)),
+    }
+}
+
+fn spoken(seconds: f64) -> String {
+    if seconds > 0.0 && seconds < 60.0 { "Less than a minute".into() } else { hours((seconds / 60.0) as u64) }
+}
+
+// ------------------------------------------------------------------ styles
+
 fn show_styles(app: &App) {
-    let mode = crate::styles::current();
-    app.set_style_name(crate::styles::label(&mode).into());
-    app.set_style_note(crate::styles::note(&mode).into());
+    let mode = styles::current();
+    app.set_style_name(styles::label(&mode).into());
+    app.set_style_note(styles::note(&mode).into());
+    app.set_style_gone(styles::gone());
     app.set_mode(mode.into());
-    let mine: Vec<MyStyle> = crate::styles::mine().into_iter().map(|(n, r)| MyStyle { name: n.into(), rules: r.into() }).collect();
-    app.set_my_styles(std::rc::Rc::new(slint::VecModel::from(mine)).into());
+    let mine = styles::mine().into_iter().map(|(name, rules)| MyStyle { name: name.into(), rules: rules.into() });
+    app.set_my_styles(list(app.get_my_styles(), mine.collect()));
 }
 
-fn fill(app: &App) {
-    let all = history::load();
-    let (y, m, d, ..) = history::now();
-    let today = history::days(y, m, d);
-    let words = |t: &str| t.split_whitespace().count();
-    let mut per = [0usize; 7];
-    for e in &all {
-        let back = today - e.day;
-        if (0..7).contains(&back) { per[6 - back as usize] += words(&e.text); }
-    }
-    let top = *per.iter().max().unwrap_or(&0) as f32;
-    app.set_bars(slint::ModelRc::new(slint::VecModel::from(per.iter().map(|&w| if top > 0.0 { w as f32 / top } else { 0.0 }).collect::<Vec<_>>())));
-    const WD: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]; // 1970-01-01 was a Thursday
-    app.set_days(slint::ModelRc::new(slint::VecModel::from(
-        (0..7).map(|i| SharedString::from(if i == 6 { "Today" } else { WD[(today - 6 + i).rem_euclid(7) as usize] })).collect::<Vec<_>>())));
-    let week: usize = per.iter().sum();
-    let short = |w: usize| if w == 0 { String::new() } else if w < 1000 { w.to_string() } else { format!("{:.1}k", w as f32 / 1000.0) };
-    app.set_bar_labels(slint::ModelRc::new(slint::VecModel::from(per.iter().map(|&w| SharedString::from(short(w))).collect::<Vec<_>>())));
-    app.set_week_words(num(week).into());
-    // typing at about 40 words a minute versus speaking at about 150
-    let saved = (week as f32 / 40.0 - week as f32 / 150.0).round() as i64;
-    app.set_saved(if saved >= 60 { format!("{} h {} m", saved / 60, saved % 60) } else { format!("{saved} min") }.into());
-    let when = |e: &history::Entry| match today - e.day {
-        0 => e.time.clone(),
-        1 => format!("Yesterday {}", e.time),
-        n if n < 7 => format!("{} {}", WD[e.day.rem_euclid(7) as usize], e.time),
-        n => format!("{n} days ago"),
-    };
-    app.set_recent(items(all.iter().take(4).map(|e| (when(e), e.text.replace('\n', " "))).collect()));
-    app.set_history(items(all.iter().map(|e| (when(e), e.text.clone())).collect()));
-    let s = crate::util::load_json("settings.json");
-    show_styles(app);
-    app.set_version(env!("CARGO_PKG_VERSION").into());
-    app.set_cleanup_on(s["cleanup"].as_bool().unwrap_or(true));
-    app.set_words_on(s["pill_words"].as_bool().unwrap_or(true));
-    app.set_groq_left(groq_left().into());
-    let args: Vec<String> = std::env::args().collect();
-    let bg = args.iter().position(|x| x == "--bg").and_then(|i| args.get(i + 1)).and_then(|p| p.parse::<u32>().ok());
-    let mb = bg.map(crate::util::process_mb).unwrap_or(0);
-    app.set_ram(if mb > 0 { format!("{mb} MB") } else { String::new() }.into());
-    let speak = match s["speak"].as_str().unwrap_or("en") { "hinglish" => "Hinglish", "mixed" => "Hindi + English", _ => "English" };
-    let mic = s["mic"].as_str().filter(|m| !m.is_empty()).unwrap_or("Windows default");
-    let polish = if !crate::util::key("groq").is_empty() { "On" } else { "Off: no Groq key" };
-    app.set_setup(items(vec![
-        ("You speak".into(), speak.into()),
-        ("Shortcut".into(), "Ctrl + Win".into()),
-        ("Microphone".into(), mic.into()),
-        ("Clean-up".into(), polish.into()),
-    ]));
-}
-
-fn mask(k: &str) -> String {
-    let c: Vec<char> = k.chars().collect();
-    if c.len() < 10 { return "••••".into(); }
-    format!("{}••••••{}", c[..4].iter().collect::<String>(), c[c.len() - 3..].iter().collect::<String>())
-}
-
-fn show_keys(app: &App) {
-    let get = |n: &str| { let k = crate::util::key(n); if k.is_empty() { String::new() } else { mask(&k) } };
-    app.set_dg_saved(get("deepgram").into());
-    app.set_groq_saved(get("groq").into());
-}
-
-static DG_BAL: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
-const WM_BALANCE: u32 = 0x8000 + 7;
-
-/// What is left on the Deepgram account. Needs a key with admin or owner rights; read once per opening.
-fn deepgram_balance() -> String {
-    let k = crate::util::key("deepgram");
-    if k.is_empty() { return "Add your Deepgram key first".into(); }
-    let t = std::time::Duration::from_secs(8);
-    let get = |url: &str| ureq::get(url).timeout(t).set("Authorization", &format!("Token {k}")).call();
-    let projects: serde_json::Value = match get("https://api.deepgram.com/v1/projects") {
-        Ok(r) => serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or_default(),
-        Err(ureq::Error::Status(..)) => return "This key can't read the balance".into(),
-        Err(_) => return "Can't check right now".into(),
-    };
-    let Some(id) = projects["projects"][0]["project_id"].as_str() else { return "No project on this key".into() };
-    match get(&format!("https://api.deepgram.com/v1/projects/{id}/balances")) {
-        Ok(r) => {
-            let v: serde_json::Value = serde_json::from_str(&r.into_string().unwrap_or_default()).unwrap_or_default();
-            let list = v["balances"].as_array().cloned().unwrap_or_default();
-            if list.is_empty() { return "No credit left".into(); }
-            let amount: f64 = list.iter().filter_map(|b| b["amount"].as_f64()).sum();
-            let units = list[0]["units"].as_str().unwrap_or("usd");
-            if units.eq_ignore_ascii_case("usd") { format!("${amount:.2} left") } else { format!("{amount:.0} {units} left") }
-        }
-        Err(ureq::Error::Status(..)) => "This key can't read the balance. It needs admin rights.".into(),
-        Err(_) => "Can't check right now".into(),
-    }
-}
-
-/// Asks the service whether the key works, before saving it.
-fn check_key(deepgram: bool, k: &str) -> Result<(), String> {
-    let t = std::time::Duration::from_secs(8);
-    let r = if deepgram {
-        ureq::get("https://api.deepgram.com/v1/projects").timeout(t).set("Authorization", &format!("Token {k}")).call()
+/// Saves the style that is being written. A new one is used from now on; one you only correct is used if it was before.
+/// false: something is not right yet, and the page says what.
+fn save_style(app: &App) -> bool {
+    let (name, rules, old) = (app.get_d_name(), app.get_d_rules(), app.get_editing());
+    let (name, rules, old) = (name.trim(), rules.trim(), old.as_str());
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    let problem = if name.is_empty() {
+        "Give it a name.".into()
+    } else if name.chars().count() > 30 {
+        format!("The name has {} letters. Up to 30 fit.", name.chars().count())
+    } else if ["formal", "prompt"].iter().any(|n| same(n, name)) {
+        "Sondar uses this name itself. Pick another one.".into()
+    } else if rules.is_empty() {
+        "Say how it should sound.".into()
+    } else if rules.chars().count() > 600 {
+        format!("That is {} letters. Up to 600 fit.", rules.chars().count())
     } else {
-        ureq::get("https://api.groq.com/openai/v1/models").timeout(t).set("Authorization", &format!("Bearer {k}")).call()
+        let mut taken = false;
+        let saved = styles::change(|mine, mode| {
+            taken = mine.iter().any(|(n, _)| same(n, name) && n != old);
+            if taken {
+                return;
+            }
+            match mine.iter_mut().find(|(n, _)| n == old) {
+                Some(style) => *style = (name.into(), rules.into()),
+                None => mine.push((name.into(), rules.into())),
+            }
+            if old.is_empty() || *mode == format!("u:{old}") {
+                *mode = format!("u:{name}");
+            }
+        });
+        match (taken, saved) {
+            (true, _) => "You already have a style with this name.".into(),
+            (_, true) => String::new(),
+            _ => "It could not be saved. Try again.".into(),
+        }
     };
-    match r {
-        Ok(_) => Ok(()),
-        Err(ureq::Error::Status(401 | 403, _)) => Err("This key was not accepted. Copy it again, the whole key.".into()),
-        Err(ureq::Error::Status(c, _)) => Err(format!("The service answered {c}. Try again in a minute.")),
-        Err(_) => Err("Could not reach the service. Check your internet and try again.".into()),
+    let good = problem.is_empty();
+    if good {
+        app.set_editing(name.into()); // so the keyboard goes to its Edit button
+    }
+    app.set_style_error(problem.into());
+    show_styles(app);
+    good
+}
+
+fn delete_style(app: &App, name: &str) {
+    saved(styles::change(|mine, mode| {
+        mine.retain(|(n, _)| n != name);
+        if *mode == format!("u:{name}") {
+            *mode = "formal".into();
+        }
+    }));
+    show_styles(app);
+}
+
+// ------------------------------------------------------------------ dictionary
+
+const WORD: usize = 60;
+
+fn show_words(app: &App) {
+    let words = util::words();
+    let s = util::load_json("settings.json");
+    let (english, cleans) = (s["speak"].as_str().unwrap_or("en") == "en", s["cleanup"].as_bool().unwrap_or(true));
+    let groq = !util::key("groq").is_empty();
+    // Deepgram takes them for English only, and 50 of them; the clean-up takes all of them
+    app.set_word_note(match (words.len(), english, groq, cleans) {
+        (0, ..) => "",
+        (_, false, false, _) => "These words are not used right now. For Hindi and Hinglish they need a Groq key.",
+        (_, false, true, false) => "These words only help in styles right now, because \"Clean up what I say\" is off.",
+        (51.., true, false, _) | (51.., true, _, false) => "Without the clean-up only the first 50 words are used.",
+        _ => "",
+    }.into());
+    app.set_words(list(app.get_words(), words.into_iter().map(SharedString::from).collect()));
+}
+
+/// Changes the words in the settings file itself, not a copy read before: so nothing that is in there can get lost.
+fn change_words(f: impl FnOnce(&mut Vec<String>)) -> bool {
+    util::change_json("settings.json", |s| {
+        let mut words = s["words"].as_array().map(|a| a.iter().filter_map(|w| w.as_str()).map(String::from).collect()).unwrap_or_default();
+        f(&mut words);
+        s["words"] = json!(words);
+    })
+}
+
+/// Adds what is in the box: one word, or several with commas between them.
+fn add_words(app: &App) {
+    let (mut added, mut problem) = (false, String::new());
+    let draft = app.get_draft();
+    let saved = change_words(|words| {
+        for w in draft.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            if w.chars().count() > WORD {
+                problem = format!("A word can have up to {WORD} letters.");
+            } else if words.iter().any(|x| x.to_lowercase() == w.to_lowercase()) {
+                problem = format!("{w} is already here.");
+            } else {
+                words.insert(0, w.into());
+                added = true;
+            }
+        }
+    });
+    if !saved {
+        (added, problem) = (false, "It could not be saved. Try again.".into());
+    }
+    if added {
+        app.set_draft("".into());
+    }
+    app.set_removed("".into());
+    app.set_word_msg(problem.into());
+    show_words(app);
+}
+
+/// The list may have changed in the file: only the word you see is taken out.
+fn remove_word(app: &App, row: usize) {
+    let Some(word) = app.get_words().row_data(row) else { return };
+    let mut at = None;
+    let done = change_words(|words| {
+        at = words.iter().position(|x| word == x.as_str());
+        if let Some(at) = at {
+            words.remove(at);
+        }
+    });
+    if saved(done) {
+        REMOVED.set(at.unwrap_or(0));
+        app.set_removed(word);
+    }
+    app.set_word_msg("".into());
+    show_words(app);
+}
+
+thread_local! {
+    /// where the word stood that you have just removed
+    static REMOVED: Cell<usize> = const { Cell::new(0) };
+}
+
+fn undo_word(app: &App) {
+    let word = app.get_removed().to_string();
+    let done = change_words(|words| {
+        if !words.contains(&word) {
+            words.insert(REMOVED.get().min(words.len()), word);
+        }
+    });
+    if saved(done) {
+        app.set_removed("".into());
+    }
+    show_words(app);
+}
+
+// ------------------------------------------------------------------ settings
+
+fn show_settings(app: &App) {
+    let s = util::load_json("settings.json");
+    let on = |name: &str| s[name].as_bool().unwrap_or(true);
+    let speak = s["speak"].as_str().filter(|v| matches!(*v, "hinglish" | "mixed")).unwrap_or("en");
+    let saved = |name| masked(&util::key(name)).into();
+    app.set_dg_saved(saved("deepgram"));
+    app.set_groq_saved(saved("groq"));
+    app.set_speechmatics(app.get_dg_saved().is_empty() && !util::key("speechmatics").is_empty()); // from version 1
+    app.set_cleanup(on("cleanup"));
+    app.set_only_me(on("my_voice_only"));
+    app.set_pill_words(on("pill_words"));
+    app.set_with_windows(install::starts_with_windows());
+    app.set_speak(speak.into());
+    app.set_speak_note(match (speak, app.get_groq_saved().is_empty(), on("cleanup")) {
+        ("mixed", true, _) => "This needs a Groq key. Until then your words stay as you say them, in English letters.",
+        ("mixed", _, false) => "This needs \"Clean up what I say\", which is off. Your words stay as you say them, in English letters.",
+        _ => "",
+    }.into());
+    show_words(app); // the language decides what the words are good for
+}
+
+/// "gsk_••••••x7Q": enough to know which key it is, and no more.
+fn masked(key: &str) -> String {
+    let c: Vec<char> = key.chars().collect();
+    match c.len() {
+        0 => String::new(),
+        1..=11 => "••••••".into(),
+        n => format!("{}••••••{}", c[..4].iter().collect::<String>(), c[n - 3..].iter().collect::<String>()),
     }
 }
 
+/// Checks a key with its service and saves it. With an empty box it takes the key you have copied.
+fn save_key(app: &App, deepgram: bool) {
+    let draft = if deepgram { app.get_dg_draft() } else { app.get_groq_draft() };
+    let typed = !draft.trim().is_empty();
+    let key = if typed { draft.trim().to_string() } else { window::clipboard().unwrap_or_default().trim().to_string() };
+    let problem = if key.is_empty() {
+        "Copy your key first, then press Paste."
+    } else if !util::key_shape_ok(&key) {
+        "That doesn't look like a key. Copy only the key, nothing around it."
+    } else if deepgram && key.starts_with("gsk_") {
+        "This is a Groq key. It goes in the Groq box below."
+    } else if !deepgram && !key.starts_with("gsk_") {
+        "This is not a Groq key. Groq keys start with gsk_."
+    } else {
+        ""
+    };
+    if !problem.is_empty() {
+        draft_is(app, deepgram, ""); // so the button pastes the next one
+        return say(app, deepgram, false, problem);
+    }
+    say(app, deepgram, false, "");
+    busy(app, deepgram, true);
+    draft_is(app, deepgram, &key); // dots in the box: something did come
+    thread::spawn(move || {
+        let answer = check_key(deepgram, &key);
+        window::later(move || page(|a| key_checked(a, deepgram, &key, answer)));
+    });
+}
 
-pub fn run(measure: bool) {
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
-        if slint::platform::set_platform(Box::new(Plat(win.clone()))).is_err() { return; }
-        let app = App::new().unwrap();
-        let mut px = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::new(64, 64);
-        px.make_mut_bytes().copy_from_slice(include_bytes!("../assets/logo-64.rgba"));
-        app.set_logo(slint::Image::from_rgba8(px));
-        fill(&app);
-        let weak = app.as_weak();
-        app.on_copy(move |i| {
-            if let Some(a) = weak.upgrade() {
-                if let Some(it) = a.get_history().row_data(i as usize) { crate::paste::copy(&it.text); }
-            }
-        });
-        app.set_glass(glass_level());
-        let weak = app.as_weak();
-        let weak2 = app.as_weak();
-        app.on_set_flag(move |name, on| {
-            crate::util::save_setting(name.as_str(), serde_json::json!(on));
-            if let Some(a) = weak2.upgrade() {
-                match name.as_str() {
-                    "cleanup" => a.set_cleanup_on(on),
-                    "pill_words" => a.set_words_on(on),
-                    _ => {}
-                }
-            }
-        });
-        app.on_open_url(move |u| {
-            let url = crate::tray::wide(u.as_str());
-            let op = crate::tray::wide("open");
-            unsafe { windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), 1); }
-        });
-        app.on_set_glass(move |g| {
-            crate::util::save_setting("glass", serde_json::json!(g));
-            if let Some(a) = weak.upgrade() {
-                a.set_glass(g);
-                let hwnd = HWND_MAIN.load(std::sync::atomic::Ordering::Relaxed) as HWND;
-                a.global::<T>().set_glass(g);
-                redraw(hwnd);
-            }
-        });
-        app.on_star(move || {
-            let url = crate::tray::wide("https://github.com/utkarshalpha/sondar");
-            let op = crate::tray::wide("open");
-            unsafe { windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), 1); }
-        });
-        let weak = app.as_weak();
-        app.on_save_style(move || {
-            let Some(a) = weak.upgrade() else { return };
-            let name: String = a.get_d_name().trim().chars().take(30).collect();
-            let rules: String = a.get_d_rules().trim().chars().take(600).collect();
-            let old = a.get_editing().to_string();
-            let mut list = crate::styles::mine();
-            let taken = ["formal", "prompt", "clean"].contains(&name.to_lowercase().as_str())
-                || list.iter().any(|(n, _)| n.eq_ignore_ascii_case(&name) && !n.eq_ignore_ascii_case(&old));
-            let err = if name.is_empty() { "Give it a name." } else if rules.is_empty() { "Say how it should sound." }
-                else if taken { "That name is already used." } else if old.is_empty() && list.len() >= 6 { "You can keep up to 6 styles." } else { "" };
-            a.set_style_error(err.into());
-            if !err.is_empty() { return; }
-            match list.iter_mut().find(|(n, _)| *n == old) {
-                Some(e) if !old.is_empty() => *e = (name.clone(), rules),
-                _ => list.push((name.clone(), rules)),
-            }
-            crate::styles::save_mine(&list);
-            crate::util::save_setting("mode", serde_json::json!(format!("u:{name}")));
-            a.set_making(false);
-            show_styles(&a);
-        });
-        let weak = app.as_weak();
-        app.on_delete_style(move |name| {
-            let Some(a) = weak.upgrade() else { return };
-            let mut list = crate::styles::mine();
-            list.retain(|(n, _)| n.as_str() != name.as_str());
-            crate::styles::save_mine(&list);
-            if crate::util::load_json("settings.json")["mode"].as_str() == Some(&format!("u:{name}")) {
-                crate::util::save_setting("mode", serde_json::json!("formal"));
-            }
-            a.set_making(false);
-            show_styles(&a);
-        });
-        let weak = app.as_weak();
-        app.on_pick_style(move |m| {
-            crate::util::save_setting("mode", serde_json::json!(m.as_str()));
-            if let Some(a) = weak.upgrade() { show_styles(&a); }
-        });
-        app.set_words(word_model(crate::util::words()));
-        let weak = app.as_weak();
-        app.on_add_word(move || {
-            let Some(a) = weak.upgrade() else { return };
-            let w = a.get_draft().trim().to_string();
-            if !w.is_empty() {
-                let mut list = crate::util::words();
-                if !list.iter().any(|x| x.eq_ignore_ascii_case(&w)) {
-                    list.insert(0, w);
-                    crate::util::save_setting("words", serde_json::json!(list));
-                }
-                a.set_words(word_model(list));
-            }
-            a.set_draft("".into());
-        });
-        let weak = app.as_weak();
-        app.on_remove_word(move |i| {
-            let Some(a) = weak.upgrade() else { return };
-            let mut list = crate::util::words();
-            if (i as usize) < list.len() {
-                list.remove(i as usize);
-                crate::util::save_setting("words", serde_json::json!(list));
-            }
-            a.set_words(word_model(list));
-        });
-        show_keys(&app);
-        if app.get_dg_saved().is_empty() { app.set_page(4); }
-        let weak = app.as_weak();
-        app.on_save_key(move |which| {
-            let Some(a) = weak.upgrade() else { return };
-            let dg = which.as_str() == "deepgram";
-            let k = if dg { a.get_dg_draft() } else { a.get_groq_draft() }.trim().to_string();
-            let (ok, msg) = if k.is_empty() { (false, "Paste a key first.".to_string()) }
-                else if !crate::util::key_shape_ok(&k) { (false, "That doesn't look like a key. Copy only the key, nothing around it.".to_string()) } else {
-                match check_key(dg, &k) {
-                    Ok(()) if !crate::util::set_key(if dg { "deepgram" } else { "groq" }, &k) => (false, "Could not save the key safely. Try again.".into()),
-                    Ok(()) => {
-                        // the key was pasted from the clipboard: don't leave it lying there
-                        if crate::paste::get_text().is_some_and(|c| String::from_utf16_lossy(&c).trim_end_matches(char::from(0)).trim() == k) { crate::paste::copy(""); }
-                        (true, if dg { "Saved and working. Press Ctrl + Win anywhere and talk.".into() } else { "Saved and working. Clean-up and styles are on.".into() })
-                    }
-                    Err(e) => (false, e),
-                }
-            };
-            if dg { a.set_dg_ok(ok); a.set_dg_msg(msg.into()); if ok { a.set_dg_draft("".into()); } }
-            else { a.set_groq_ok(ok); a.set_groq_msg(msg.into()); if ok { a.set_groq_draft("".into()); } }
-            show_keys(&a);
-            fill(&a);
-        });
-        app.on_get_key(|which| {
-            let url = if which.as_str() == "deepgram" { "https://console.deepgram.com/signup" } else { "https://console.groq.com/keys" };
-            unsafe { windows_sys::Win32::UI::Shell::ShellExecuteW(std::ptr::null_mut(), crate::tray::wide("open").as_ptr(), crate::tray::wide(url).as_ptr(), std::ptr::null(), std::ptr::null(), 1); }
-        });
-        let weak = app.as_weak();
-        app.on_copy_link(move || {
-            crate::paste::copy("https://github.com/utkarshalpha/sondar");
-            if let Some(a) = weak.upgrade() { a.set_copied(true); }
-        });
-        app.show().unwrap();
-
-        let inst = GetModuleHandleW(std::ptr::null());
-        let cls = wide(CLASS);
-        let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-                             hbrBackground: GetStockObject(BLACK_BRUSH) as _, ..std::mem::zeroed() };
-        RegisterClassW(&wc);
-        let title = wide("Sondar");
-        let style = WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-        let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, 1100, 720,
-                                   std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
-        let dpi = GetDpiForWindow(hwnd);
-        let scale = dpi as f32 / 96.0;
-        SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon(GetSystemMetricsForDpi(SM_CXICON, dpi)) as isize);
-        SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon(GetSystemMetricsForDpi(SM_CXSMICON, dpi)) as isize);
-        win.window().dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: scale });
-        ST.with(|s| *s.borrow_mut() = Some(State { win: win.clone(), app: app.clone_strong(), buf: vec![], w: 0, h: 0, scale, hover: 0, pressed: 0 }));
-
-        let m = MARGINS { cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1 };
-        DwmExtendFrameIntoClientArea(hwnd, &m);
-        HWND_MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
-        apply_theme(hwnd);
-        let round: i32 = 2;
-        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE as u32, &round as *const _ as _, 4);
-        let mut wa: RECT = std::mem::zeroed();
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut wa as *mut _ as _, 0);
-        let (aw, ah) = (wa.right - wa.left, wa.bottom - wa.top);
-        let w = ((900.0 * scale) as i32).min(aw * 92 / 100);
-        let h = ((620.0 * scale) as i32).min(ah * 92 / 100);
-        SetWindowPos(hwnd, std::ptr::null_mut(), wa.left + (aw - w) / 2, wa.top + (ah - h) / 2, w, h, SWP_NOZORDER | SWP_FRAMECHANGED);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        if measure { SetTimer(hwnd, 1, 12000, None); }
-        let h = hwnd as isize;
-        std::thread::spawn(move || {
-            let b = deepgram_balance();
-            *DG_BAL.lock().unwrap() = Some(b);
-            PostMessageW(h as HWND, WM_BALANCE, 0, 0);
-        });
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-            if msg.message == WM_BALANCE {
-                if let Some(b) = DG_BAL.lock().unwrap().take() { app.set_dg_balance(b.into()); }
-                redraw(hwnd);
-                continue;
-            }
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+fn key_checked(app: &App, deepgram: bool, key: &str, answer: Result<(), No>) {
+    let (which, had) = if deepgram { ("deepgram", app.get_dg_saved()) } else { ("groq", app.get_groq_saved()) };
+    busy(app, deepgram, false);
+    if !had.is_empty() && app.get_replacing() != which {
+        return; // you pressed Cancel meanwhile
+    }
+    match answer {
+        Ok(()) => {}
+        Err(No::Wrong(problem)) => {
+            draft_is(app, deepgram, ""); // the button is "Paste" again: checking this one once more would not help
+            return say(app, deepgram, false, &problem);
         }
+        Err(No::Later(problem)) => return say(app, deepgram, false, &problem),
+    }
+    if !util::set_key(which, key) {
+        return say(app, deepgram, false, "The key works, but it could not be saved. Try again.");
+    }
+    draft_is(app, deepgram, "");
+    if window::clipboard().is_some_and(|c| c.trim() == key) {
+        window::copy(""); // it does not have to lie there any longer
+    }
+    if !deepgram {
+        let _ = std::fs::remove_file(util::home().join("groq-usage.json")); // that was the old key's
+    }
+    fill(app);
+    let (here, open) = (app.get_page() == SETTINGS, app.get_replacing());
+    app.set_replacing(if here { which } else { "" }.into());
+    if here {
+        app.invoke_back(); // the box closes, and the keyboard goes to its button
+    }
+    if open != which {
+        app.set_replacing(open); // the other key's box stays as it was
+    }
+    say(app, deepgram, true, match (deepgram, app.get_running(), app.get_cleanup()) {
+        (true, true, _) => "Saved, and it works. Press Ctrl + Win anywhere and talk.",
+        (true, false, _) => "Saved, and it works.",
+        (false, _, true) => "Saved, and it works. Clean-up and styles are ready.",
+        (false, _, false) => "Saved, and it works. Styles are ready. Clean-up is off, you can switch it on below.",
+    });
+}
+
+fn say(app: &App, deepgram: bool, good: bool, what: &str) {
+    if deepgram {
+        app.set_dg_ok(good);
+        app.set_dg_msg(what.into());
+    } else {
+        app.set_groq_ok(good);
+        app.set_groq_msg(what.into());
+    }
+}
+
+fn busy(app: &App, deepgram: bool, yes: bool) {
+    if deepgram { app.set_dg_busy(yes) } else { app.set_groq_busy(yes) }
+}
+
+fn draft_is(app: &App, deepgram: bool, text: &str) {
+    if deepgram { app.set_dg_draft(text.into()) } else { app.set_groq_draft(text.into()) }
+}
+
+const WAIT: Duration = Duration::from_secs(8);
+
+/// Why a key was not taken.
+enum No {
+    /// the key itself is wrong
+    Wrong(String),
+    /// nobody could say
+    Later(String),
+}
+
+fn check_key(deepgram: bool, key: &str) -> Result<(), No> {
+    let (service, url, scheme) =
+        if deepgram { ("Deepgram", "https://api.deepgram.com/v1/projects", "Token") } else { ("Groq", "https://api.groq.com/openai/v1/models", "Bearer") };
+    match ureq::get(url).timeout(WAIT).set("Authorization", &format!("{scheme} {key}")).call() {
+        Ok(_) => Ok(()),
+        Err(ureq::Error::Status(401 | 403, _)) => Err(No::Wrong(format!("{service} does not know this key. Copy the whole key again."))),
+        Err(ureq::Error::Status(code, _)) => Err(No::Later(format!("{service} has a problem right now (it answered {code}). Try again in a minute."))),
+        Err(_) => Err(No::Later(format!("{service} did not answer. Check your internet and try again."))),
+    }
+}
+
+/// The licences of everything Sondar is built with, as a text file: whatever opens text files opens it.
+fn licences() {
+    let file = std::env::temp_dir().join("Sondar licences.txt");
+    if std::fs::write(&file, include_str!("../assets/notices.txt")).is_ok() {
+        window::go(file.display().to_string());
+    }
+}
+
+// ------------------------------------------------------------------ usage
+
+/// Today's uses, from the last answer Groq gave: asking for them would take one.
+fn show_groq(app: &App) {
+    let u = util::load_json("groq-usage.json");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let age = now.saturating_sub(u["at"].as_u64().unwrap_or(0));
+    let (text, when) = match (u["left"].as_i64(), u["limit"].as_i64()) {
+        _ if util::key("groq").is_empty() => ("no key yet".into(), String::new()),
+        (Some(left @ 0..), Some(limit @ 1..)) if age < 86_400 => {
+            let what = if u["model"].as_str().unwrap_or("").contains("120b") {
+                ". A clean-up or a style takes one use, sometimes more."
+            } else {
+                ", for Groq's second model. Sondar asks it when the first one cannot answer."
+            };
+            (format!("{} of {} daily uses left", grouped(left as usize), grouped(limit as usize)), as_of(age) + what)
+        }
+        _ => ("not used in the last 24 hours".into(), String::new()),
+    };
+    app.set_groq_left(text.into());
+    app.set_groq_when(when.into());
+}
+
+/// The time it was `age` seconds ago, within the last day.
+fn as_of(age: u64) -> String {
+    let (.., h, m) = history::now();
+    let at = (h * 60 + m) as i64 - (age / 60) as i64;
+    let day = if at < 0 { "yesterday " } else { "" };
+    let at = at.rem_euclid(24 * 60);
+    format!("As of {day}{:02}:{:02}", at / 60, at % 60)
+}
+
+thread_local! {
+    /// the key whose credit is on the page, and since when
+    static ASKED: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
+}
+
+/// Asks Deepgram what is left on the account: only when you open this page, and at most once a minute.
+fn see_balance(app: &App) {
+    let key = util::key("deepgram");
+    if key.is_empty() {
+        app.set_balance("no key yet".into());
+        app.set_balance_note("Add one in Settings.".into());
+        return;
+    }
+    if ASKED.with_borrow(|a| a.as_ref().is_some_and(|(k, at)| *k == key && at.elapsed() < Duration::from_secs(60))) {
+        return;
+    }
+    ASKED.set(Some((key.clone(), Instant::now())));
+    app.set_balance("asking for your credit".into());
+    app.set_balance_note("This can take a few seconds.".into());
+    thread::spawn(move || {
+        let answer = balance(&key);
+        window::later(move || page(|a| {
+            if ASKED.with_borrow(|now| now.as_ref().is_none_or(|(k, _)| *k != key)) {
+                return; // there is another key by now
+            }
+            let (text, note) = answer.unwrap_or_else(|| {
+                ASKED.take(); // the next time you come here it tries again
+                ("the credit could not be read".into(), "Check your internet, then open this page again.")
+            });
+            a.set_balance(text.into());
+            a.set_balance_note(if note.is_empty() { as_of(0) + "." } else { note.into() }.into());
+        }));
+    });
+}
+
+/// None: no answer. No second line: this was the credit a moment ago.
+fn balance(key: &str) -> Option<(String, &'static str)> {
+    let hidden = Some(("your key can't show the credit".into(), "You can see it on Deepgram's page."));
+    let refused = |code| match code {
+        401 => Some(("this key is refused".into(), "Put a new one in Settings.")),
+        403 => hidden.clone(),
+        _ => None,
+    };
+    let ask = |url: &str| match ureq::get(url).timeout(WAIT).set("Authorization", &format!("Token {key}")).call() {
+        Ok(r) => Ok(r.into_string().ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(json!(null))),
+        Err(ureq::Error::Status(code, _)) => Err(code),
+        Err(_) => Err(0),
+    };
+    let projects: serde_json::Value = match ask("https://api.deepgram.com/v1/projects") {
+        Ok(v) => v,
+        Err(code) => return refused(code),
+    };
+    let Some(id) = projects["projects"][0]["project_id"].as_str() else { return hidden };
+    let v = match ask(&format!("https://api.deepgram.com/v1/projects/{id}/balances")) {
+        Ok(v) => v,
+        Err(code) => return refused(code),
+    };
+    let all = v["balances"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let amount: f64 = all.iter().filter_map(|b| b["amount"].as_f64()).sum();
+    Some(match all.first().map(|b| b["units"].as_str().unwrap_or("usd")) {
+        None => ("no credit on this account".into(), "You can see your plan on Deepgram's page."),
+        Some(unit) if unit.eq_ignore_ascii_case("usd") => (format!("${amount:.2} left"), ""),
+        Some(unit) => (format!("{amount:.0} {unit} left"), ""),
+    })
+}
+
+// ------------------------------------------------------------------ the part that waits for the shortcut
+
+fn show_memory(app: &App) {
+    let waiting = background();
+    let mb = |n: u64| if n == 0 { SharedString::new() } else { format!("{n} MB").into() };
+    app.set_running(waiting.is_some());
+    app.set_ram(mb(waiting.map_or(0, util::process_mb)));
+    app.set_own_ram(mb(util::memory_mb()));
+}
+
+/// The process that waits for the shortcut, found by its tray icon.
+fn background() -> Option<u32> {
+    let mut id = 0;
+    unsafe {
+        let tray = FindWindowW(crate::tray::wide(crate::tray::CLASS).as_ptr(), std::ptr::null());
+        if !tray.is_null() {
+            GetWindowThreadProcessId(tray, &mut id);
+        }
+    }
+    (id != 0).then_some(id)
+}
+
+fn start_sondar() {
+    if window::pretend(|p| p.opened.push("Sondar".into())).is_some() {
+        return;
+    }
+    if let Ok(me) = std::env::current_exe() {
+        let _ = std::process::Command::new(me).arg("--background").spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(day: i64, text: &str) -> Entry {
+        Entry { day, time: "09:05".into(), text: text.into(), note: String::new() }
+    }
+
+    #[test]
+    fn times_and_numbers_read_well() {
+        let today = history::days(2027, 1, 3); // a Sunday
+        let at = |day| when(&entry(day, ""), today);
+        assert_eq!((at(today), at(today - 1), at(today - 2)), ("09:05".into(), "Yesterday 09:05".into(), "Fri 09:05".into()));
+        assert_eq!((at(today - 6), at(today - 7)), ("Mon 09:05".into(), "27 Dec 2026".into()));
+        assert_eq!(when(&entry(history::days(2027, 3, 1), ""), history::days(2027, 3, 20)), "1 Mar 09:05");
+        assert_eq!((grouped(0), grouped(999), grouped(1000), grouped(1234567)), ("0".into(), "999".into(), "1,000".into(), "1,234,567".into()));
+        assert_eq!((brief(0), brief(999), brief(1000), brief(12345)), ("".into(), "999".into(), "1.0k".into(), "12.3k".into()));
+        assert_eq!((typing_saved(20), typing_saved(3214)), (String::new(), "59 min of typing saved".into()));
+        assert_eq!((spoken(0.0), spoken(20.0), spoken(7200.0), spoken(36855.0)), ("0 min".into(), "Less than a minute".into(), "2 h".into(), "10 h 14 min".into()));
+        assert_eq!(note("another voice left out: tea"), "Another voice left out: tea");
+        assert_eq!((masked(""), masked("short"), masked("gsk_abcdefghijkx7Q")), ("".into(), "••••••".into(), "gsk_••••••x7Q".into()));
+    }
+
+    #[test]
+    fn long_texts_are_cut_after_a_word() {
+        assert_eq!(beginning(&"word ".repeat(46)), None);
+        let cut = beginning(&"word, ".repeat(60)).unwrap();
+        assert!(cut.ends_with("word…") && cut.chars().count() < 222, "{cut}");
+        assert_eq!(beginning("Goal\n- one\n- two\n\nMore\n- three").unwrap(), "Goal\n- one\n- two…");
+        assert!(beginning(&"ऊ".repeat(500)).unwrap().chars().count() == 221); // no space anywhere, and three bytes a letter
+    }
+
+    /// A dashboard on invented files, not on the screen.
+    fn open(name: &str, files: &[(&str, &str)]) -> (App, std::rc::Rc<Win>, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, text) in files {
+            std::fs::write(dir.join(file), text).unwrap();
+        }
+        std::env::set_var("SONDAR_HOME", &dir);
+        NEWEST.set(None);
+        window::PRETEND.set(Some(Default::default()));
+        let (app, canvas) = window::load(App::new).unwrap();
+        start(&app);
+        let win = Win::new(Ui::Main(app.clone_strong()), canvas, None);
+        play(&win, "size 900 620 1");
+        (app, win, dir)
+    }
+
+    fn play(win: &Win, steps: &str) {
+        window::play(win, &steps.replace(';', "\n"), Path::new("."), |what, rest| match what {
+            "page" => page(|a| a.invoke_open(rest.parse().unwrap())),
+            _ => panic!("{what} {rest}"),
+        });
+    }
+
+    fn setting(name: &str) -> serde_json::Value {
+        util::load_json("settings.json")[name].clone()
+    }
+
+    #[test]
+    fn everything_works_from_the_keyboard() {
+        let key = r#"{"deepgram": "0123456789abcdef0123456789abcdef", "groq": "gsk_0123456789abcdefghij"}"#;
+        let (app, win, dir) = open("keyboard", &[("keys.json", key), ("settings.json", r#"{"words": ["Shimla"]}"#)]);
+        assert_eq!(app.get_page(), 0);
+        // Tab walks through the pages at the left, Enter and Space press
+        play(&win, "key tab;key tab;key enter");
+        assert_eq!(app.get_page(), 1);
+        play(&win, "key tab;key space");
+        assert_eq!(app.get_page(), 2);
+        play(&win, "key shift+tab;key shift+tab;key enter");
+        assert_eq!(app.get_page(), 0);
+
+        // the dictionary: letters, an emoji in its two halves, copy and paste, and Enter to add
+        play(&win, "page 3;click 400 170;type Smile 😀;key enter");
+        assert_eq!((app.get_draft().as_str(), setting("words")), ("", json!(["Smile 😀", "Shimla"])));
+        play(&win, "type shimla;key enter");
+        assert_eq!((app.get_draft().as_str(), app.get_word_msg().as_str()), ("shimla", "shimla is already here."));
+        play(&win, "key ctrl+a;key ctrl+x");
+        assert_eq!((app.get_draft().as_str(), window::clipboard().unwrap().as_str()), ("", "shimla"));
+        play(&win, "clip Sondar, Kubernetes;key ctrl+v;key enter");
+        assert_eq!(setting("words"), json!(["Kubernetes", "Sondar", "Smile 😀", "Shimla"]));
+
+        // a style of your own: what is wrong is said
+        play(&win, "page 2");
+        app.invoke_pick_style("prompt".into());
+        assert_eq!((setting("mode"), app.get_style_name().as_str()), (json!("prompt"), "Prompt"));
+        app.set_making(true);
+        app.set_d_name("Formal".into());
+        assert!(!app.invoke_save_style() && app.get_style_error().contains("itself"));
+        app.set_d_name("LinkedIn".into());
+        app.set_d_rules("x".repeat(601).into());
+        assert!(!app.invoke_save_style() && app.get_style_error().contains("601"));
+        app.set_d_rules("Short and friendly.".into());
+        assert!(app.invoke_save_style());
+        assert_eq!((setting("mode"), app.get_my_styles().row_count()), (json!("u:LinkedIn"), 1));
+        app.set_editing("".into()); // a second one with the same name
+        app.set_d_name("linkedin".into());
+        assert!(!app.invoke_save_style() && app.get_style_error().contains("already"));
+        assert!(app.invoke_back() && !app.get_making());
+        app.invoke_delete_style("LinkedIn".into());
+        assert_eq!((setting("mode"), setting("styles")), (json!("formal"), json!([])));
+
+        // links open after the click, and only once
+        app.invoke_go(PAGE.into());
+        assert_eq!(window::pretend(|p| p.opened.clone()).unwrap(), [PAGE]);
+        end(dir);
+    }
+
+    #[test]
+    fn esc_closes_one_thing_at_a_time() {
+        let key = r#"{"deepgram": "0123456789abcdef0123456789abcdef", "groq": "gsk_0123456789abcdefghij"}"#;
+        let (app, win, dir) = open("esc", &[("keys.json", key)]);
+        let closed = || window::pretend(|p| p.closed).unwrap();
+        let tabs = |n: usize| play(&win, &vec!["key tab"; n].join(";"));
+        history::remember("one", "", "");
+        look();
+
+        // the question before the history is deleted: it starts on Cancel, and Esc is the same
+        play(&win, "page 1");
+        tabs(8);
+        play(&win, "key enter");
+        assert_eq!(app.get_asking(), "history");
+        play(&win, "key esc");
+        assert!(app.get_asking().is_empty() && !closed());
+        play(&win, "key enter"); // the keyboard is back on the button
+        assert_eq!(app.get_asking(), "history");
+        play(&win, "key enter");
+        assert!(app.get_asking().is_empty() && app.get_history().row_count() == 1);
+
+        // a style: first out of the box you write in, then the form
+        play(&win, "page 2");
+        tabs(10);
+        play(&win, "key enter;type LinkedIn");
+        assert!(app.get_making() && app.get_d_name() == "LinkedIn");
+        play(&win, "key esc");
+        assert!(app.get_making());
+        play(&win, "key esc");
+        assert!(!app.get_making() && !closed());
+        play(&win, "key enter"); // what you had begun is still there
+        assert!(app.get_making() && app.get_d_name() == "LinkedIn");
+        play(&win, "key tab;type Short and friendly.;key tab;key tab;key space");
+        assert_eq!((app.get_making(), setting("mode")), (false, json!("u:LinkedIn")));
+        play(&win, "key enter"); // on its Edit button
+        assert!(app.get_making() && app.get_editing() == "LinkedIn");
+        play(&win, "key esc;key esc;key tab;key enter");
+        assert_eq!(app.get_asking(), "style LinkedIn");
+        play(&win, "key tab;key enter");
+        assert_eq!((setting("mode"), setting("styles")), (json!("formal"), json!([])));
+        play(&win, "key enter"); // and then on "Create your own style", empty again: the last one was saved
+        assert!(app.get_making() && app.get_d_name().is_empty() && app.get_d_rules().is_empty());
+
+        // another key: Cancel while it is being checked means that it is not taken
+        play(&win, "page 4");
+        app.set_replacing("groq".into());
+        key_checked(&app, false, "gsk_another0123456789", Err(No::Wrong("Groq does not know this key.".into())));
+        assert_eq!((app.get_replacing().as_str(), app.get_groq_msg().as_str()), ("groq", "Groq does not know this key."));
+        play(&win, "key esc;key esc"); // out of the box you write in, then the box itself
+        assert!(app.get_replacing().is_empty() && !closed());
+        key_checked(&app, false, "gsk_another0123456789", Ok(()));
+        assert!(app.get_groq_saved().ends_with("hij"));
+
+        play(&win, "key esc");
+        assert!(closed());
+        end(dir);
+    }
+
+    #[test]
+    fn keys_are_checked_before_they_are_sent() {
+        let (app, win, dir) = open("keys", &[]);
+        assert_eq!((app.get_page(), app.get_welcome()), (SETTINGS, true)); // no key yet
+        app.invoke_save_key("deepgram".into());
+        assert_eq!(app.get_dg_msg(), "Copy your key first, then press Paste.");
+        for (which, key, says) in [("deepgram", "gsk_0123456789abcdefghij", "Groq box"), ("groq", "0123456789abcdef0123456789", "gsk_"), ("groq", "two words here", "look like a key")] {
+            play(&win, &format!("clip {key}"));
+            app.invoke_save_key(which.into());
+            let said = if which == "groq" { app.get_groq_msg() } else { app.get_dg_msg() };
+            assert!(said.contains(says) && !app.get_dg_busy() && !app.get_groq_busy(), "{which}: {said}");
+        }
+        assert!(app.get_dg_saved().is_empty() && !dir.join("keys.json").exists());
+        end(dir);
+    }
+
+    #[test]
+    fn history_stays_in_place_while_you_dictate() {
+        let (app, win, dir) = open("history", &[("keys.json", r#"{"deepgram": "0123456789abcdef0123456789abcdef"}"#)]);
+        let long = "one two three four five ".repeat(20);
+        for i in 0..60 {
+            history::remember(&if i % 9 == 0 { long.clone() } else { format!("number {i}") }, "", if i == 58 { "cancelled" } else { "" });
+        }
+        look();
+        play(&win, "page 1");
+        assert_eq!((app.get_history().row_count(), app.get_recent().row_count()), (60, 3));
+        assert_eq!(app.get_history().row_data(1).unwrap().note, "Cancelled, so it was not pasted.");
+        // the arrow keys: to the end and back, Space opens a long one, Enter copies it
+        app.set_open_row(5);
+        history::remember("a new one", "", "");
+        look();
+        assert_eq!((app.get_history().row_count(), app.get_open_row()), (61, 6));
+        assert!(app.invoke_copy(0) && window::clipboard().unwrap() == "a new one");
+        app.invoke_clear_history();
+        assert_eq!((app.get_history().row_count(), app.get_open_row()), (0, -1));
+        end(dir);
+    }
+
+    /// What is drawn piece by piece must be the same as drawing all of it.
+    #[test]
+    fn small_changes_draw_the_whole_truth() {
+        let key = r#"{"deepgram": "0123456789abcdef0123456789abcdef"}"#;
+        let (app, win, dir) = open("pieces", &[("keys.json", key)]);
+        for i in 0..30 {
+            history::remember(&format!("number {i}"), "", "");
+        }
+        look();
+        for steps in ["dark", "size 900 620 1.5", "move 90 60", "move 90 95", "click 90 95;wait 300", "wheel 500 400 -200;wait 300", "key tab;key tab", "size 720 460 1", "page 3;click 400 170",
+            "type abc;wait 700", "page 4;wheel 500 300 -900;wait 400", "light;wait 200", "key tab;key tab;key tab;wait 200", "page 0;move 500 420;wait 200"] {
+            play(&win, steps);
+            let piece = win.pixels.borrow().clone();
+            win.draw_all();
+            let all = win.pixels.borrow();
+            let wrong = piece.iter().zip(all.iter()).filter(|(a, b)| a != b).count();
+            assert!(piece.len() == all.len() && wrong == 0, "{steps}: {wrong} of {} points are old", all.len());
+        }
+        drop(app);
+        end(dir);
+    }
+
+    fn end(dir: std::path::PathBuf) {
+        window::PRETEND.set(None);
+        std::env::remove_var("SONDAR_HOME");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

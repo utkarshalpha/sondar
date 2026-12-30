@@ -22,7 +22,8 @@ use crate::tray::wide;
 /// What a button on the pill does.
 #[derive(Clone)]
 pub enum Act {
-    OpenSettings,
+    /// a page of Sondar's own window
+    Open(i32),
     MicSettings,
     SoundSettings,
     Copy(String),
@@ -795,7 +796,7 @@ fn act(a: Act) {
     show(State::Hidden);
     let uri = match a {
         Act::Close | Act::Leave => return,
-        Act::OpenSettings => return crate::tray::open_dashboard(),
+        Act::Open(page) => return crate::tray::open_dashboard(Some(page)),
         Act::Copy(t) => {
             return match crate::paste::copy(&t) {
                 true => crate::messages::copied().show(),

@@ -18,7 +18,9 @@ mod polish;
 mod styles;
 mod tape;
 mod tray;
+mod ui;
 mod util;
+mod window;
 mod writer;
 
 use std::sync::atomic::Ordering;
@@ -82,8 +84,12 @@ fn main() {
     if has("--pill-demo") {
         return pill_demo();
     }
+    // draws the window without showing it: the steps come from a file, the pictures go beside it
+    if let Some(steps) = after("--dashboard-shots").map(std::path::Path::new) {
+        return dashboard::shots(&std::fs::read_to_string(steps).unwrap_or_default(), steps.parent().unwrap_or(steps));
+    }
     if has("--dashboard") {
-        return dashboard::run(has("--measure"));
+        return dashboard::run(has("--measure"), after("--page").and_then(|p| p.parse().ok()));
     }
     if has("--uninstall") {
         return install::uninstall();
@@ -102,7 +108,7 @@ fn main() {
     tape::recover();
     writer::send_saved_ones();
     if has("--open") || util::key("deepgram").is_empty() {
-        tray::open_dashboard(); // the first time: straight to Settings > Keys
+        tray::open_dashboard(None); // the first time: straight to Settings > Keys
     }
     log(&format!("Sondar {} started, {} MB", env!("CARGO_PKG_VERSION"), memory_mb()));
     run(rx, tx);
@@ -172,6 +178,7 @@ fn run(events: Receiver<Event>, tx: Sender<Event>) {
                 while writer::pending() > 0 && Instant::now() < until {
                     thread::sleep(Duration::from_millis(50));
                 }
+                history::flush();
                 log("quit");
                 std::process::exit(0);
             }

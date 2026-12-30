@@ -4,14 +4,14 @@ Updated every chat. Last update: 2026-12-31.
 
 Sondar 2.0 is the native Windows app, written in Rust. The release page still has the old Python app (1.0.3).
 
-One phase at a time: build it, test it, show it, get the yes, close it. Only then the next one.
+One phase at a time: build it, show it, get the yes. Only then the next one. Everything is tested together, once, before the release.
 
 | # | Phase | State |
 |---|-------|-------|
 | 0 | The engine: shortcut, live words, clean-up, paste, never lose a word, first words sooner | done |
 | 1 | The pill: same room at both ends, short messages, waits when the internet drops | done |
-| 2 | The window: Home and History | now |
-| 3 | The window: Styles and Dictionary | next |
+| 2 | The window: Home, where everything fits, and History, which can be deleted and says what happened | done |
+| 3 | The window: Styles and Dictionary | now |
 | 4 | The window: Settings and Usage | next |
 | 5 | Setup that asks first, and removes itself cleanly | next |
 | 6 | README, privacy policy, licence notices, code signing files | next |
@@ -161,3 +161,14 @@ exe              about 7.3 MB
 - The pill says less: "Pasted" without a word count, "Copied to clipboard", "Cancelled" with Copy, and nothing at all when you said nothing.
 - Tested with 11 internet cases: normal, cut in the middle, a short drop, cut twice, gone from the start, finished or cancelled while it waits, the pill closed while it waits, gone for more than five minutes. No word was lost in any of them.
 - The project's own 28 checks (`cargo test`) run one after the other now: some of them share a folder, and side by side they got in each other's way.
+
+## 2026-12-31 (later)
+- The window is new inside: its own frame with Windows' glass, still without a browser engine, and only what has changed is drawn again.
+- Home looks as before, and everything fits: the list at the bottom is no longer cut off.
+- History can be deleted, after a question: the list and the recordings Sondar has kept. What still waits for the internet stays.
+- History says when a dictation was cancelled, when it was written later, and when another voice was left out. A bar shows how far down the list you are, and new dictations come in without moving what you are reading.
+- Words are counted per day on their own now, so the week is right with more than 200 dictations too.
+- When another program holds the history file, nothing is lost: the words go in with the next dictation.
+- The window works with the keyboard alone: Tab, arrow keys, Enter, Space and Esc.
+- 38 checks. The new ones press keys in a window that is drawn in memory only.
+- Styles, Dictionary, Usage and Settings open in the new window too; how they look is the next step.

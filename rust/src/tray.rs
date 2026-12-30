@@ -34,19 +34,14 @@ pub fn icon(px: i32) -> HICON {
     unsafe { CreateIconFromResourceEx(png.as_ptr(), png.len() as u32, 1, 0x0003_0000, px, px, LR_DEFAULTCOLOR) }
 }
 
-/// Opens the dashboard, or brings it forward if it is already open.
-pub fn open_dashboard() {
-    unsafe {
-        let cls = wide(crate::dashboard::CLASS);
-        let h = FindWindowW(cls.as_ptr(), std::ptr::null());
-        if !h.is_null() {
-            ShowWindow(h, SW_RESTORE);
-            SetForegroundWindow(h);
-            return;
-        }
+/// Opens the dashboard, or brings it forward if it is already open. `page`: the one it shows then.
+pub fn open_dashboard(page: Option<i32>) {
+    if crate::window::bring_forward(crate::dashboard::CLASS, page) {
+        return;
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Ok(new) = std::process::Command::new(exe).args(["--dashboard", "--bg", &std::process::id().to_string()]).spawn() {
+        let page = page.map(|p| ["--page".to_string(), p.to_string()]);
+        if let Ok(new) = std::process::Command::new(exe).arg("--dashboard").args(page.into_iter().flatten()).spawn() {
             unsafe { AllowSetForegroundWindow(new.id()) }; // you clicked here, so it may come to the front
         }
     }
@@ -93,7 +88,7 @@ unsafe fn menu(hwnd: HWND) {
     PostMessageW(hwnd, WM_NULL, 0, 0); // Windows' own advice: else the next click outside does not close the menu
     DestroyMenu(m);
     match pick {
-        1 => open_dashboard(),
+        1 => open_dashboard(None),
         2 => {
             remove(hwnd);
             crate::hook::send(crate::Event::Quit); // what is being written right now is finished first
@@ -132,14 +127,14 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     }
     if msg == WM_TRAY {
         match (lp & 0xffff) as u32 {
-            WM_LBUTTONUP => open_dashboard(),
+            WM_LBUTTONUP => open_dashboard(None),
             WM_RBUTTONUP => menu(hwnd),
             _ => {}
         }
         return 0;
     }
     if msg == WM_OPEN {
-        open_dashboard();
+        open_dashboard(None);
         return 0;
     }
     if msg == TASKBAR_CREATED && msg != 0 {

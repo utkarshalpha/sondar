@@ -10,22 +10,42 @@ pub fn home() -> PathBuf {
     PathBuf::from(base).join(".sondar")
 }
 
-/// Reads a JSON file of Sondar's. Another part of Sondar may be writing it this very moment: then it waits and reads again.
-fn read(name: &str) -> std::io::Result<serde_json::Value> {
+/// Reads a file of Sondar's. Another part of Sondar, or a backup, may be using it this very moment: then it waits and
+/// reads again.
+pub fn read(name: &str) -> std::io::Result<Vec<u8>> {
     let mut tries = 0;
     loop {
-        match std::fs::read_to_string(home().join(name)) {
-            // a BOM from Notepad is fine
-            Ok(s) => return serde_json::from_str(s.trim_start_matches('\u{feff}')).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound || tries == 5 => return Err(e),
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+        match std::fs::read(home().join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound && tries < 5 => std::thread::sleep(std::time::Duration::from_millis(20)),
+            done => return done,
         }
         tries += 1;
     }
 }
 
+fn read_json(name: &str) -> std::io::Result<serde_json::Value> {
+    let b = read(name)?;
+    let b = b.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&b); // a BOM from Notepad is fine
+    serde_json::from_slice(b).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 pub fn load_json(name: &str) -> serde_json::Value {
-    read(name).unwrap_or(serde_json::Value::Null)
+    read_json(name).unwrap_or(serde_json::Value::Null)
+}
+
+/// The file is there, but what is in it makes no sense.
+pub fn damaged(name: &str) -> bool {
+    matches!(read_json(name), Err(e) if e.kind() == std::io::ErrorKind::InvalidData)
+}
+
+/// A damaged file gets another name and stays: "settings (damaged 2026-12-30 21.05).json".
+pub fn put_aside(name: &str) {
+    let (stem, end) = name.rsplit_once('.').unwrap_or((name, "txt"));
+    let (y, m, d, h, mi) = crate::history::now();
+    let aside = format!("{stem} (damaged {y}-{m:02}-{d:02} {h:02}.{mi:02}).{end}");
+    if std::fs::rename(home().join(name), home().join(&aside)).is_ok() {
+        log(&format!("{name} was damaged: it is now {aside}"));
+    }
 }
 
 /// Writes a file so that it is always either the old one or the new one, whole: never half of it, even if the power goes.
@@ -34,7 +54,8 @@ pub fn write_safely(path: &Path, data: &[u8]) -> bool {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = PathBuf::from(format!("{}.{}.tmp", path.display(), std::process::id()));
-    if std::fs::write(&tmp, data).is_ok() {
+    // on the disk before it takes the old one's place: else a power cut can leave an empty file under the right name
+    if std::fs::File::create(&tmp).and_then(|mut f| f.write_all(data).and_then(|_| f.sync_all())).is_ok() {
         for _ in 0..20 {
             if std::fs::rename(&tmp, path).is_ok() {
                 return true;
@@ -56,14 +77,14 @@ pub fn words() -> Vec<String> {
 /// a damaged one is put aside and a fresh one started.
 pub fn change_json(name: &str, change: impl FnOnce(&mut serde_json::Value)) -> bool {
     let path = home().join(name);
-    let mut v = match read(name) {
+    let mut v = match read_json(name) {
         Ok(v) if v.is_object() => v,
         Err(e) if e.kind() != std::io::ErrorKind::NotFound && e.kind() != std::io::ErrorKind::InvalidData => {
             log(&format!("{name} is busy ({e}): not changed"));
             return false;
         }
         _ => {
-            let _ = std::fs::rename(&path, path.with_extension("unreadable.json"));
+            put_aside(name); // if there is one
             serde_json::json!({})
         }
     };
@@ -125,18 +146,20 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect()
 }
 
-/// A saved key in plain text, or "" if none. Old plain-text keys are locked the first time they are read.
+/// A saved key in plain text, or "" if none. Version 1 saved keys as plain text: all of those are locked the first time
+/// one is read, also the ones for services that Sondar no longer uses.
 pub fn key(name: &str) -> String {
     let v = load_json("keys.json");
-    let Some(raw) = v[name].as_str() else { return String::new() };
-    if let Some(h) = raw.strip_prefix("dpapi:") {
-        return unhex(h).and_then(|b| dpapi(&b, false)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default();
+    for (n, k) in v.as_object().into_iter().flatten() {
+        if let Some(plain) = k.as_str().map(str::trim).filter(|k| !k.is_empty() && !k.starts_with("dpapi:")) {
+            set_key(n, plain);
+        }
     }
-    let plain = raw.trim().to_string();
-    if !plain.is_empty() {
-        set_key(name, &plain);
+    let raw = v[name].as_str().unwrap_or("").trim();
+    match raw.strip_prefix("dpapi:") {
+        Some(h) => unhex(h).and_then(|b| dpapi(&b, false)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default(),
+        None => raw.to_string(),
     }
-    plain
 }
 
 /// Locks and saves one key, keeping the others. Returns false if it could not be saved safely.
@@ -187,6 +210,11 @@ pub fn open_link(what: &str) {
     unsafe { ShellExecuteW(std::ptr::null_mut(), w("open").as_ptr(), w(what).as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
 }
 
+/// Bytes as whole MB, rounded the way everybody rounds.
+fn mb(bytes: usize) -> u64 {
+    (bytes as u64 + (1 << 19)) >> 20
+}
+
 /// Private memory of another process, in MB (0 if it cannot be read).
 pub fn process_mb(pid: u32) -> u64 {
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -199,7 +227,7 @@ pub fn process_mb(pid: u32) -> u64 {
         c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
         let ok = GetProcessMemoryInfo(h, &mut c as *mut _ as *mut _, c.cb) != 0;
         CloseHandle(h);
-        if ok { (c.PrivateUsage / (1024 * 1024)) as u64 } else { 0 }
+        if ok { mb(c.PrivateUsage) } else { 0 }
     }
 }
 
@@ -211,7 +239,7 @@ pub fn memory_mb() -> u64 {
         let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
         c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
         if GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut _ as *mut _, c.cb) != 0 {
-            (c.PrivateUsage / (1024 * 1024)) as u64
+            mb(c.PrivateUsage)
         } else {
             0
         }
@@ -292,7 +320,30 @@ mod tests {
         std::fs::write(dir.join("settings.json"), "{\"a\": 1, \"b").unwrap();
         assert!(save_setting("c", serde_json::json!(3)));
         assert_eq!(load_json("settings.json"), serde_json::json!({"c": 3}));
-        assert!(dir.join("settings.unreadable.json").exists());
+        let aside = std::fs::read_dir(&dir).unwrap().flatten().find(|f| f.file_name().to_string_lossy().starts_with("settings (damaged 2")).unwrap();
+        assert_eq!(std::fs::read_to_string(aside.path()).unwrap(), "{\"a\": 1, \"b");
+        // held by another program: it is not changed, and nothing in it is lost
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("settings.json")).unwrap();
+        assert!(!save_setting("d", serde_json::json!(4)) && !damaged("settings.json"));
+        drop(held);
+        assert_eq!(load_json("settings.json"), serde_json::json!({"c": 3}));
+        std::env::remove_var("SONDAR_HOME");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keys_from_version_1_are_all_locked() {
+        if dpapi(b"test", true).is_none() {
+            return println!("Windows locks nothing in this session: not tested");
+        }
+        let dir = std::env::temp_dir().join(format!("k{}", std::process::id()));
+        std::env::set_var("SONDAR_HOME", &dir);
+        assert!(write_safely(&dir.join("keys.json"), br#"{"deepgram": " invented-1 ", "speechmatics": "invented-2", "groq": ""}"#));
+        assert_eq!((key("groq"), key("deepgram")), (String::new(), "invented-1".into()));
+        let file = std::fs::read_to_string(dir.join("keys.json")).unwrap();
+        assert!(!file.contains("invented"), "{file}");
+        assert_eq!((key("deepgram"), key("speechmatics")), ("invented-1".into(), "invented-2".into()));
         std::env::remove_var("SONDAR_HOME");
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -32,6 +32,25 @@ fn shortcut(link: &PathBuf, exe: &PathBuf, args: &str) {
     hidden("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps]);
 }
 
+fn at_start() -> PathBuf {
+    menu().join(r"Startup\Sondar.lnk")
+}
+
+/// Does Sondar start with Windows?
+pub fn starts_with_windows() -> bool {
+    at_start().exists()
+}
+
+/// Switches that on or off. false: it did not work.
+pub fn start_with_windows(on: bool) -> bool {
+    if on {
+        shortcut(&at_start(), &target(), "");
+    } else {
+        let _ = std::fs::remove_file(at_start());
+    }
+    starts_with_windows() == on
+}
+
 /// True when this copy is already the installed one (or lives anywhere in Sondar's folder).
 fn installed_here() -> bool {
     let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
@@ -60,7 +79,7 @@ pub fn install_if_needed() -> bool {
         return false;
     }
     shortcut(&menu().join("Sondar.lnk"), &exe, "--open");
-    shortcut(&menu().join(r"Startup\Sondar.lnk"), &exe, "");
+    shortcut(&at_start(), &exe, "");
     let e = exe.display().to_string();
     for (name, kind, val) in [
         ("DisplayName", "REG_SZ", "Sondar".to_string()),
@@ -85,7 +104,7 @@ pub fn install_if_needed() -> bool {
 pub fn uninstall() {
     hidden("taskkill", &["/F", "/IM", "sondar-native.exe", "/FI", &format!("PID ne {}", std::process::id())]);
     let _ = std::fs::remove_file(menu().join("Sondar.lnk"));
-    let _ = std::fs::remove_file(menu().join(r"Startup\Sondar.lnk"));
+    let _ = std::fs::remove_file(at_start());
     hidden("reg", &["delete", UNINSTALL_KEY, "/f"]);
     let dir = home().join("native");
     let _ = Command::new("cmd")

@@ -135,7 +135,7 @@ fn write(job: Job) -> Option<Msg> {
             pasted()
         }
     };
-    history::add_usage(secs);
+    history::add_usage(secs, w.text.split_whitespace().count());
     let ms = |m: Option<u128>| m.map(|m| m.to_string()).unwrap_or("-".into());
     log(&format!(
         "spoke {secs:.1}s | connect {} ms | first words {} ms | stop->final {heard_in} ms | polish {polish_ms} ms, {:?} | stop->pasted {} ms | {} chars | {} MB",
@@ -286,7 +286,7 @@ pub fn send_saved() -> Result<(), Trouble> {
                 let w = polish::write(heard.text.trim(), t.lang, t.style.as_deref());
                 let raw = if t.style.is_some() { roman(&heard.text) } else { String::new() };
                 history::remember(&w.text, &raw, "from a saved recording");
-                history::add_usage(t.seconds());
+                history::add_usage(t.seconds(), w.text.split_whitespace().count());
                 log(&format!("a saved recording of {:.0} s is written", t.seconds()));
                 t.discard();
                 pill::report(messages::saved_recording_ready(w.text));

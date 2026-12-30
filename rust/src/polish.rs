@@ -1,6 +1,7 @@
 //! Groq, after you stop: fillers out, grammar and punctuation fixed, Hinglish kept in English letters. Or written in the
 //! style you asked for. Any problem: your words go out as you said them and the pill says why. Never nothing.
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use crate::hinglish::hinglish;
 use crate::util::log;
@@ -24,6 +25,15 @@ numbers and technical terms as they are, and keep the meaning, tone and every de
 \"accha\", \"matlab\" and \"na\" are not words to translate; drop them. Never leave Devanagari or Hindi words in the result.";
 
 const MODELS: [&str; 2] = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]; // the second has its own limit when the first is full
+
+/// Until when a model is full, as Groq said, and with which key: asking it sooner would only keep you waiting.
+static FULL: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
+
+fn full(key: &str, model: &str) -> bool {
+    let mut f = FULL.lock().unwrap_or_else(|e| e.into_inner());
+    f.retain(|x| x.2 > Instant::now());
+    f.iter().any(|x| x.0 == key && x.1 == model)
+}
 
 /// What became of your words.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,6 +94,9 @@ fn excuse(out: &str, said: &str) -> bool {
 }
 
 fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str, secs: u64) -> Result<String, No> {
+    if full(key, model) {
+        return Err(No::Limit);
+    }
     let letters = text.chars().count() as u64;
     let body = serde_json::json!({
         "model": model,
@@ -102,8 +115,11 @@ fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str, secs: u64
         .send_string(&body.to_string());
     let resp = match r {
         Ok(resp) => resp,
-        Err(ureq::Error::Status(429 | 413, _)) => {
-            log(&format!("groq limit reached on {model}"));
+        Err(ureq::Error::Status(code @ (429 | 413), r)) => {
+            // 413: only this text is too long for it
+            let wait = r.header("retry-after").and_then(|s| s.parse::<f32>().ok()).filter(|_| code == 429).unwrap_or(0.0).clamp(0.0, 1800.0);
+            log(&format!("groq limit reached on {model}, free again in {wait} s"));
+            FULL.lock().unwrap_or_else(|e| e.into_inner()).push((key.into(), model.into(), Instant::now() + Duration::from_secs_f32(wait)));
             return Err(No::Limit);
         }
         Err(ureq::Error::Status(code, _)) => {

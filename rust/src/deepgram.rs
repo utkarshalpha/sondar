@@ -8,9 +8,9 @@
 //! The socket never blocks. rustls keeps its own buffers, so a write that has to wait is never sent twice.
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use tungstenite::client::IntoClientRequest;
@@ -25,7 +25,8 @@ use crate::util::log;
 type Secure = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 type Ws = WebSocket<MaybeTlsStream<TcpStream>>;
 
-const HOST: &str = "api.deepgram.com";
+/// The same service at two places, for the same key and the same price. From India Europe is almost twice as close.
+const PLACES: [&str; 2] = ["api.deepgram.com", "api.eu.deepgram.com"];
 /// No sign of life for this long: the link is dead, even if Windows has not noticed.
 const SILENT: Duration = Duration::from_secs(8);
 /// A tenth of a second: how close to the end of the tape counts as all of it.
@@ -104,6 +105,35 @@ pub fn tls() -> Arc<rustls::ClientConfig> {
     .clone()
 }
 
+static NEAR: AtomicUsize = AtomicUsize::new(0);
+
+/// The nearer place; after a failed try the other one.
+fn place(tries: usize) -> &'static str {
+    PLACES[(NEAR.load(Ordering::Relaxed) + tries) % PLACES.len()]
+}
+
+/// Knocks at both three times and remembers who opens sooner. Nothing is sent. False: nobody did, no internet.
+fn find_near() -> bool {
+    let knocks = PLACES.map(|host| {
+        std::thread::spawn(move || {
+            let _ = (host, 443).to_socket_addrs(); // looked up before, so only the way there counts
+            let knock = |_| {
+                let t = Instant::now();
+                reach(host).map(|_| t.elapsed().as_millis())
+            };
+            (0..3).filter_map(knock).min()
+        })
+    });
+    let took = knocks.map(|k| k.join().ok().flatten());
+    let near = (0..PLACES.len()).filter(|i| took[*i].is_some()).min_by_key(|i| took[*i]);
+    if let Some(i) = near {
+        if NEAR.swap(i, Ordering::Relaxed) != i {
+            log(&format!("deepgram: {} is nearer ({took:?} ms)", PLACES[i]));
+        }
+    }
+    near.is_some()
+}
+
 /// The first address that answers. A server has several, of the old and the new kind (IPv4, IPv6), and on some networks
 /// one kind leads nowhere: the next is tried after a quarter of a second instead of after the first has given up.
 fn reach(host: &str) -> Option<TcpStream> {
@@ -177,11 +207,73 @@ fn pretend_offline() -> bool {
     t0.elapsed().as_secs_f32() < *secs
 }
 
-fn connect(key: &str, lang: &str) -> Result<Ws, Trouble> {
+/// A secure line opened ahead of time. Nothing is sent on it until you press.
+struct Ready {
+    line: Secure,
+    host: &'static str,
+    since: Instant,
+}
+
+static READY: Mutex<Option<Ready>> = Mutex::new(None);
+/// Deepgram hangs up on a silent line after a minute (in Europe; in America after ten seconds).
+const KEEPS: Duration = Duration::from_secs(50);
+/// the last dictation, or the start of the app
+static USED: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A live session, as soon as possible: on the line kept ready, if there is one. When nothing has come back for a while, a
+/// new line is tried beside it, then another at the other place, and so on: the first to answer is taken.
+fn connect(key: &str, lang: &'static str, tries: usize) -> Result<Ws, Trouble> {
     if pretend_offline() {
         return Err(Trouble::Offline);
     }
-    begin(secure(HOST)?, HOST, key, lang)
+    *lock(&USED) = Some(Instant::now());
+    let ready = lock(&READY).take().filter(|r| r.since.elapsed() < KEEPS);
+    let kept = ready.is_some();
+    let (tx, rx) = channel();
+    let go = |line: Option<Secure>, host: &'static str, n: usize| {
+        let (tx, key) = (tx.clone(), key.to_string());
+        std::thread::spawn(move || {
+            // for tests: SONDAR_TEST_DEAD=1, the first line is closed; SONDAR_TEST_SILENT=2, the first two never answer
+            let test = |name: &str| std::env::var(name).ok().and_then(|s| s.parse().ok()).unwrap_or(0usize);
+            if n < test("SONDAR_TEST_DEAD") {
+                line.as_ref().map(|l| l.sock.shutdown(std::net::Shutdown::Both));
+            }
+            if n < test("SONDAR_TEST_SILENT") {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            let _ = tx.send((host, line.map_or_else(|| secure(host), Ok).and_then(|l| begin(l, host, &key, lang))));
+        });
+    };
+    match ready {
+        Some(r) => go(Some(r.line), r.host, 0),
+        None => go(None, place(tries), 0),
+    }
+    let mut patience = Duration::from_millis(if kept { 700 } else { 2500 });
+    let (mut tried, mut open, mut why) = (1, 1, Trouble::Offline);
+    while open > 0 {
+        let next = match rx.recv_timeout(patience) {
+            Ok((_, Ok(ws))) => return Ok(ws),
+            Ok((host, Err(t))) => {
+                (open, why) = (open - 1, t);
+                match t.passes() {
+                    true => (kept && tried == 1).then(|| place(tries)), // the kept line had been cut
+                    false if host == PLACES[0] => return Err(t),
+                    false => Some(PLACES[0]), // your key was checked there: only that place can refuse it
+                }
+            }
+            Err(_) => (tried < 4).then(|| place(tries + tried - usize::from(kept))),
+        };
+        if let Some(host) = next {
+            go(None, host, tried);
+            (tried, open) = (tried + 1, open + 1);
+        }
+        patience = Duration::from_millis(2500);
+    }
+    Err(why)
 }
 
 fn would_block(e: &tungstenite::Error) -> bool {
@@ -247,6 +339,32 @@ enum Wire {
 /// What broke the link: the reason for you, and for the log.
 type Broken = (Trouble, String);
 
+/// Deepgram answers on a beat: first after one second of sound, then once every second. It knows a word when it has heard
+/// about half a second of voice. So the sound waits until your voice begins and goes out with some silence ahead of it, just
+/// so much that the beat falls half a second into your first word. Sent as it comes, the word would wait for the beat, up to
+/// a second. This gives the length of that silence. None: not yet.
+fn on_the_beat(tape: &Tape) -> Option<usize> {
+    let now = tape.len();
+    let beat = match tape.voice {
+        Some(from) => now.max(from + BYTES_PER_SECOND / 2),
+        None if now >= BYTES_PER_SECOND * 3 / 2 => now, // not a word so far, or a microphone too soft to tell
+        None => return None,
+    };
+    Some(beat.next_multiple_of(BYTES_PER_SECOND) - beat)
+}
+
+/// That silence, softer than any room. With plain zeros the first answer came back empty now and then.
+fn hush(bytes: usize) -> Vec<u8> {
+    let mut x = 0x2545_F491u32;
+    let mut soft = || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        (x % 17) as i16 - 8
+    };
+    (0..bytes / 2).flat_map(|_| soft().to_le_bytes()).collect()
+}
+
 struct Link {
     key: String,
     lang: &'static str,
@@ -257,6 +375,10 @@ struct Link {
     /// where on the tape this link began, and how far it has been sent
     base: usize,
     sent: usize,
+    /// the silence sent ahead of the first sound; none yet: the sound still waits for its moment
+    lead: Option<usize>,
+    /// you have stopped: nothing waits any more
+    over: bool,
     /// up to here on the tape the words are final
     sure: usize,
     parts: Vec<Part>,
@@ -292,6 +414,8 @@ impl Link {
             wire: Wire::Down(now), // the first turn dials
             base: 0,
             sent: 0,
+            lead: None,
+            over: false,
             sure: 0,
             parts: Vec::new(),
             guess: String::new(),
@@ -313,9 +437,11 @@ impl Link {
 
     fn dial(&mut self) {
         let (tx, rx) = channel();
-        let (key, lang) = (self.key.clone(), self.lang);
+        // after a break the nearer place again: it catches up at once (America works through what was missed at little more
+        // than speaking speed, so your last words would come seconds late)
+        let (key, lang, tries) = (self.key.clone(), self.lang, self.fails.saturating_sub(1) as usize);
         std::thread::spawn(move || {
-            let _ = tx.send(connect(&key, lang));
+            let _ = tx.send(connect(&key, lang, tries));
         });
         self.wire = Wire::Opening(rx);
     }
@@ -346,6 +472,7 @@ impl Link {
                     }
                     (self.base, self.sent, self.fails) = (self.sure, self.sure, 0);
                     (self.full, self.closed, self.heard, self.alive) = (false, false, None, Instant::now());
+                    self.lead = (self.links > 1).then_some(0);
                     self.wire = Wire::Up(Box::new(ws));
                     crate::pill::trouble(self.turn, None);
                 }
@@ -375,6 +502,11 @@ impl Link {
                 Err(e) if would_block(&e) => return Ok(()),
                 Err(e) => return Err((Trouble::Offline, format!("sending failed, {e}"))),
             }
+        }
+        if self.lead.is_none() {
+            let Some(quiet) = on_the_beat(tape).or(self.over.then_some(0)) else { return Ok(()) };
+            self.lead = Some(quiet);
+            self.full = quiet > 0 && say(ws, Message::Binary(hush(quiet)))?;
         }
         // at most one second of sound per turn: after a break the tape catches up quickly without filling the memory
         let end = tape.len().min(self.sent + BYTES_PER_SECOND);
@@ -445,7 +577,7 @@ impl Link {
             }
             self.guess.clear();
             let secs = v["start"].as_f64().unwrap_or(0.0) + v["duration"].as_f64().unwrap_or(0.0);
-            self.sure = self.sure.max((self.base + (secs * 16_000.0) as usize * 2).min(self.sent));
+            self.sure = self.sure.max(self.at(secs).min(self.sent));
         } else {
             self.guess = words.to_string();
         }
@@ -479,8 +611,12 @@ impl Link {
 
     /// How much of the tape Deepgram has heard to the end, its words final.
     fn confirmed(&self) -> usize {
-        let heard = self.heard.map(|s| self.base + (s * BYTES_PER_SECOND as f64) as usize).unwrap_or(0);
-        self.sure.max(heard)
+        self.sure.max(self.heard.map_or(0, |secs| self.at(secs)))
+    }
+
+    /// Where on the tape a moment on Deepgram's clock is.
+    fn at(&self, secs: f64) -> usize {
+        self.base + ((secs * 16_000.0) as usize * 2).saturating_sub(self.lead.unwrap_or(0))
     }
 }
 
@@ -582,6 +718,7 @@ pub fn listen(key: &str, mut tape: Tape, sound: Receiver<Vec<u8>>, ctl: &Ctl, tu
         tape.discard(); // a tap by mistake
         return None;
     }
+    link.over = true;
     let left = (tape.len() - link.sent.min(tape.len())) / BYTES_PER_SECOND;
     let until = Instant::now() + Duration::from_millis(6000 + left as u64 * 50);
     let mut asked = false;
@@ -631,8 +768,20 @@ fn cancelled(tape: Tape, link: &Link) {
     }
 }
 
-/// A whole recording in one go: when the live link did not hear all of it, and for recordings kept from before.
+/// A whole recording in one go: when the live link did not hear all of it, and for recordings kept from before. If one
+/// place cannot take it, the other one is asked.
 pub fn transcribe(key: &str, tape: &mut Tape) -> Result<Words, Trouble> {
+    let mut why = Trouble::Offline;
+    for host in [place(0), place(1)] {
+        match whole(host, key, tape) {
+            Err(t) => why = if why == Trouble::Offline { t } else { why },
+            words => return words,
+        }
+    }
+    Err(why)
+}
+
+fn whole(host: &str, key: &str, tape: &mut Tape) -> Result<Words, Trouble> {
     if pretend_offline() {
         return Err(Trouble::Offline);
     }
@@ -646,7 +795,7 @@ pub fn transcribe(key: &str, tape: &mut Tape) -> Result<Words, Trouble> {
         .timeout_read(Duration::from_secs(30 + secs / 10))
         .build();
     let sent = web
-        .post(&format!("https://{HOST}/v1/listen?{}", options(lang)))
+        .post(&format!("https://{host}/v1/listen?{}", options(lang)))
         .set("Authorization", &format!("Token {key}"))
         .set("Content-Type", "audio/wav")
         .set("Content-Length", &size.to_string())
@@ -668,14 +817,33 @@ pub fn transcribe(key: &str, tape: &mut Tape) -> Result<Words, Trouble> {
     }
 }
 
-/// Runs for the life of the app: looks Deepgram up every 30 s while someone used the PC in the last 10 minutes, so a
-/// press never waits on finding the server.
+/// Runs for the life of the app, so that a press never waits. While someone uses the PC, it knows which of Deepgram's places
+/// is nearer and has its address at hand. For 20 minutes after a dictation it also keeps a line to it ready. (Not in
+/// America, where a silent line is cut after ten seconds: who is sent there is close and has a new one in no time.)
 pub fn keep_warm() {
-    std::thread::spawn(|| loop {
-        if crate::util::idle_secs() < 600 {
-            let _ = (HOST, 443).to_socket_addrs();
+    *lock(&USED) = Some(Instant::now());
+    std::thread::spawn(|| {
+        let mut checked: Option<Instant> = None;
+        loop {
+            let mut pause = 10;
+            if crate::util::idle_secs() < 600 {
+                if checked.is_none_or(|t| t.elapsed() > Duration::from_secs(1800)) {
+                    checked = find_near().then(Instant::now);
+                }
+                let host = place(0);
+                let dictating = lock(&USED).is_some_and(|t| t.elapsed() < Duration::from_secs(1200));
+                let old = lock(&READY).as_ref().is_none_or(|r| r.since.elapsed() + Duration::from_secs(12) > KEEPS);
+                if host == PLACES[1] && dictating && old {
+                    match secure(host) {
+                        Ok(line) => *lock(&READY) = Some(Ready { line, host, since: Instant::now() }),
+                        Err(_) => pause = 60,
+                    }
+                } else {
+                    let _ = (host, 443).to_socket_addrs();
+                }
+            }
+            std::thread::sleep(Duration::from_secs(pause));
         }
-        std::thread::sleep(Duration::from_secs(30));
     });
 }
 
@@ -709,6 +877,26 @@ mod tests {
         assert!(Trouble::Offline.passes() && !Trouble::Key.passes() && !Trouble::Credit.passes());
     }
 
+    /// The sound goes out as soon as the voice is noticed; with the silence ahead of it, a second is full half a second in.
+    #[test]
+    fn the_first_word_meets_the_beat() {
+        std::env::set_var("SONDAR_HOME", std::env::temp_dir().join(format!("beat{}", std::process::id())));
+        let piece = |loud: i16| (0..320).flat_map(|i| (if i % 2 == 0 { loud } else { -loud }).to_le_bytes()).collect::<Vec<u8>>();
+        let when = |quiet: usize, voice: i16| {
+            let mut t = Tape::new("en", None);
+            let r = (0..200).find_map(|i| {
+                t.push(&piece(if i < quiet { 20 } else { voice }));
+                on_the_beat(&t).map(|lead| (t.len() / 640 * 20, lead / 32))
+            });
+            t.discard();
+            r.unwrap()
+        };
+        assert_eq!(when(10, 3000), (280, 300)); // voice after 0.2 s: the beat is wanted at 0.7 s, so 0.3 s of silence
+        assert_eq!(when(40, 3000), (880, 700)); // after 0.8 s: at 1.3 s
+        assert_eq!(when(200, 0), (1500, 500)); // nobody speaks: after a second and a half all the same
+        assert_eq!(hush(9600).len(), 9600);
+    }
+
     /// The bookkeeping of a broken link: the next one starts where the words were sure, nothing twice, nothing missing.
     #[test]
     fn a_new_link_goes_on_where_the_words_were_sure() {
@@ -717,12 +905,14 @@ mod tests {
         let results = |start: f64, dur: f64, fin: bool, t: &str| {
             serde_json::json!({"type": "Results", "start": start, "duration": dur, "is_final": fin, "channel": {"alternatives": [{"transcript": t, "words": []}]}}).to_string()
         };
-        l.hear(&results(0.0, 4.5, true, "first part"));
-        l.hear(&results(4.5, 3.0, false, "second"));
+        l.lead = Some(BYTES_PER_SECOND / 4 * 2);
+        let lead = 0.5; // on Deepgram's clock the silence comes first
+        l.hear(&results(0.0, lead + 4.5, true, "first part"));
+        l.hear(&results(lead + 4.5, 3.0, false, "second"));
         assert_eq!((l.confirmed(), l.guess.as_str()), (144_000, "second"));
         l.broke((Trouble::Offline, "test".into()));
         assert!(l.guess.is_empty() && matches!(l.wire, Wire::Down(_)));
-        (l.base, l.links) = (l.sure, 2); // and is back
+        (l.base, l.links, l.lead) = (l.sure, 2, Some(0)); // and is back: no silence this time
         l.hear(&results(0.0, 5.5, true, "second part"));
         assert_eq!(l.confirmed(), 10 * BYTES_PER_SECOND);
         assert_eq!(join(&l.parts, l.voice()).text, "first part second part");

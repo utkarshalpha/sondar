@@ -1,63 +1,34 @@
 # Sondar: road to production
 
-Updated every chat. Last update: 2026-12-29.
+Updated every chat. Last update: 2026-12-30.
 
-```
-Overall   [############--------]  60%
-```
+Sondar 2.0 is the native Windows app, written in Rust. The release page still has the old Python app (1.0.3).
 
-| # | Stage | Progress | State |
-|---|-------|----------|-------|
-| 1 | Python app fixes (RAM, slow start, Hinglish, audit) | `[##########]` 100% | done |
-| 2 | Gen Z style (third mode) | `[##########]` 100% | done, commit 4a94901, not installed yet |
-| 3 | Pick the new app stack | `[##########]` 100% | Rust + Win32 |
-| 4 | Rust app, slice 1: hotkey -> mic -> Deepgram -> paste | `[########--]` 80% | built: 388 KB file, 1.4 MB memory; waiting for your test (Ctrl+Alt+Space) |
-| 5 | Rust app, the rest: pill, tray, settings, modes, Hinglish, sign-in, meetings | `[#######---]` 70% | pill (all states), tray, styles, dictionary, never-lose-words done and installed; sign-in and meetings left |
-| 6 | Faster paste after you stop talking | `[----------]` 0% | pipeline change, works in Python and Rust |
-| 7 | Logo + sign-in page + dashboard redesign | `[#######---]` 70% | mono logo, glass dashboard (Home, History, Styles, Dictionary, Settings, Invite) done; sign-in page left |
-| 8 | Production launch (see checklist) | `[#---------]` 10% | needs your decisions |
+| # | Stage | State |
+|---|-------|-------|
+| 1 | Shortcut, microphone, live words, clean-up, paste | done |
+| 2 | Never lose a word (internet drop, crash, locked PC, microphone pulled out) | done |
+| 3 | The pill: same room at both ends, clear messages, no shadow | done |
+| 4 | First words sooner | done: about 0.7 s after you start talking, it was 1.7 s |
+| 5 | Settings window: every text true, language, keyboard, screen scaling | now |
+| 6 | Setup that asks first, and removes itself cleanly | next |
+| 7 | Licence notices, privacy policy, code signing files | next |
+| 8 | README for the new app | next |
+| 9 | Release 2.0 | waits for a yes |
 
-## Where we are now (baseline, Python build 2ee7c7a)
+## Before the release
 
-```
-exe size         40.7 MB
-RAM (private)    about 59 MB idle
-stop -> paste    about 2 s   (speech engine finish + Groq polish about 0.8-1 s)
-```
+- [x] Keys locked with Windows' own protection (DPAPI), not plain text
+- [x] Runs on a PC without Visual C++ installed
+- [x] Log is capped, and never holds your words
+- [x] Deepgram is told not to keep the audio for training
+- [ ] Setup asks first; uninstall leaves nothing behind
+- [ ] Language can be chosen, history can be cleared, start with Windows can be switched off
+- [ ] Notices for every library inside, "Made with Slint" beside the download link
+- [ ] Privacy policy, shown during setup
+- [ ] Code signing: SignPath Foundation, free for open source. They sign projects that have already released, so 2.0 goes out unsigned first
 
-Goal for the Rust app: exe under 10 MB, RAM under 20 MB idle, hotkey never missed when the PC is low on memory.
-The wait after you stop is mostly network (Deepgram finishing + Groq), so stage 6 fixes it, not the language.
-
-## Rust port: must keep these fixes (parity list)
-
-- Stale Ctrl/Win pruning with GetAsyncKeyState; wait for keys up before paste, else show the card
-- Clipboard save/restore with the format whitelist and 32 MB cap
-- Warm Deepgram socket with KeepAlive + ping check, recycled after 240 s
-- Reconnect limits (3 after a good connect, 1 if it never connected), never on quota/cancel
-- Watchdog: one restart per 30 min, never mid-dictation, meetings only after 120 s frozen
-- Speaker mute file recovery after a crash
-- Same `~/.sondar` files and the same single-instance mutex
-- Hinglish converter: tested against outputs saved from the Python `hinglish()`
-
-## Production checklist
-
-- [ ] Code signing certificate (stops the Windows "unknown app" warning) - your decision, costs money
-- [ ] Installer (MSI or NSIS) with Start menu, startup and clean uninstall
-- [ ] Auto-update (signed update files from GitHub Releases)
-- [ ] Sign-in: Google + Microsoft OAuth apps on the live server
-- [ ] Keys stored with Windows DPAPI, not plain text
-- [ ] `.sondar` folder permissions checked
-- [ ] Meeting upload off by default, or asked once
-- [ ] Log rotation + "clear history" button
-- [ ] Crash reports (opt-in)
-- [ ] sondar-cloud: commit Live page, migrate, deploy; delete test Neon branch
-- [ ] Release on GitHub - only when you say so
-
-## Decisions waiting for you
-
-1. Go ahead with the Rust app (stage 4)?
-2. Close the two old chat windows (14 Dec, 15 Dec, about 3.4 GB) so builds have room?
-3. Install the latest Python build now (Hinglish in English letters + Gen Z)?
+Not in 2.0: sign-in, meeting notes, automatic updates.
 
 ## Log
 
@@ -173,3 +144,9 @@ exe              about 7.3 MB
 - Shortcut rewritten. Ctrl + Win counts only when no other key comes with it, so Windows' own shortcuts (Ctrl + Win + an arrow, D, F4) no longer switch the microphone on. Shift counts at any moment of either press. Esc is Sondar's only while it records, and only alone: Ctrl + Shift + Esc still opens Task Manager.
 - Locking the PC or putting it to sleep ends the recording. The words wait in the pill, with a Copy button, until you are back. The screen stays on while you speak.
 - Tray icon and its menu are sharp at every screen scaling, and the icon comes back when Windows starts slowly or its taskbar restarts.
+- First words sooner. Deepgram's American and European servers are both tried and the nearer one is used (same key, price and options; 0 of 314 test words differed). While you are dictating often, one line is kept ready, so a press needs no waiting. The first answer from Deepgram comes only when its clock reaches a full second, so a short silence is sent ahead to make that moment meet your first word.
+  Measured on nine real recordings, old and new at the same time: first words 1.75 s -> 0.74 s after the voice begins, words complete 336 -> 221 ms after you stop.
+- A line that never answers no longer holds anything up: another one is tried beside it after 0.7 s, then more, and the first to answer is taken. After a break Sondar goes back to the nearer server, which catches up at once.
+- A clean-up model that has reached its free limit is not asked again until the limit is over, so the paste comes sooner.
+- Pill: the last letter of long lines was cut in half ("can" read as "car"). Letters are now measured on the same kind of surface they are drawn on; a new check draws six long lines at seven screen scales and compares.
+- 25 automatic checks and 23 break-it cases pass on the installed build.

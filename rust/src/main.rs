@@ -252,6 +252,8 @@ fn test(what: &str, styled: bool) {
         return;
     }
     std::env::set_var("SONDAR_TEST_MIC", what);
+    deepgram::keep_warm();
+    thread::sleep(Duration::from_millis(3500)); // as in the app: a line is ready
     let (tx, rx) = mpsc::channel::<Event>();
     let (keys, later) = (tx.clone(), tx.clone());
     thread::spawn(move || run(rx, tx));
@@ -281,6 +283,7 @@ fn test(what: &str, styled: bool) {
     while busy() {
         thread::sleep(Duration::from_millis(20));
     }
+    thread::sleep(Duration::from_millis(300)); // a cancelled recording is put away a moment later
     let text = std::fs::read_to_string(&out).unwrap_or_default();
     let _ = std::fs::write(&out, format!("PILL: {}\nWAITING: {}\nTEXT: {text}\n", pill::said(), tape::waiting().len()));
 }

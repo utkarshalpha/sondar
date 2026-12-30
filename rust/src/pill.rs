@@ -329,7 +329,9 @@ impl Drop for Sheet {
 /// see. (The old drawing library said up to a whole letter too much: that was the blank at the end of the pill.)
 struct Fonts {
     scale: f32,
-    dc: HDC,
+    /// One pixel of the same kind as the pill's sheets. On any other kind Windows spaces the letters differently: measured
+    /// there, long lines came out too short and lost half of their last letter.
+    ruler: Sheet,
     old: HGDIOBJ,
     regular: HFONT,
     semibold: HFONT,
@@ -338,21 +340,21 @@ struct Fonts {
 }
 
 impl Fonts {
-    fn new(scale: f32) -> Fonts {
+    fn new(scale: f32) -> Option<Fonts> {
+        let ruler = Sheet::new(1, 1)?;
         let size = (13.0 * scale).round();
         // 6 = ClearType with its natural letter spacing; `text` turns its colours into plain smoothing
         let font = |face: &str, weight: i32| unsafe { CreateFontW(-(size as i32), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 6, 0, wide(face).as_ptr()) };
         let (regular, semibold) = (font("Segoe UI", 400), font("Segoe UI Semibold", 600));
-        let dc = unsafe { CreateCompatibleDC(std::ptr::null_mut()) };
-        let old = unsafe { SelectObject(dc, regular) };
-        Fonts { scale, dc, old, regular, semibold, base: (size * 0.35).round() }
+        let old = unsafe { SelectObject(ruler.dc, regular) };
+        Some(Fonts { scale, ruler, old, regular, semibold, base: (size * 0.35).round() })
     }
     fn width(&self, s: &str, bold: bool) -> f32 {
         let w: Vec<u16> = s.encode_utf16().collect();
         let mut z = SIZE { cx: 0, cy: 0 };
         unsafe {
-            SelectObject(self.dc, if bold { self.semibold } else { self.regular });
-            GetTextExtentPoint32W(self.dc, w.as_ptr(), w.len() as i32, &mut z);
+            SelectObject(self.ruler.dc, if bold { self.semibold } else { self.regular });
+            GetTextExtentPoint32W(self.ruler.dc, w.as_ptr(), w.len() as i32, &mut z);
         }
         z.cx as f32
     }
@@ -370,8 +372,7 @@ impl Fonts {
 impl Drop for Fonts {
     fn drop(&mut self) {
         unsafe {
-            SelectObject(self.dc, self.old);
-            DeleteDC(self.dc);
+            SelectObject(self.ruler.dc, self.old);
             DeleteObject(self.regular);
             DeleteObject(self.semibold);
         }
@@ -683,7 +684,7 @@ unsafe fn paint(hwnd: HWND, ui: &mut Ui) -> bool {
     let Some((state, live, trouble, since)) = &ui.last else { return false };
     let sc = ui.anchor.2;
     if ui.fonts.as_ref().map(|f| f.scale) != Some(sc) {
-        ui.fonts = Some(Fonts::new(sc));
+        ui.fonts = Fonts::new(sc);
     }
     let Some(f) = &ui.fonts else { return false };
     let Some(d) = draw(state, live, *trouble, since.elapsed().as_secs_f32(), ui.level, ui.t0.elapsed().as_secs_f32(), mouse_in(hwnd), f) else { return false };
@@ -916,7 +917,7 @@ pub fn shots(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
     let mut report = String::new();
     for sc in [1.0, 1.25, 1.5, 2.0] {
-        let f = Fonts::new(sc);
+        let Some(f) = Fonts::new(sc) else { continue };
         for (name, state, live, trouble) in samples() {
             let Some(mut d) = draw(&state, live, trouble, 1.5, 0.75, 2.3, (-9.0, -9.0), &f) else { continue };
             let (l, r) = d.blank();
@@ -941,7 +942,7 @@ mod tests {
     #[test]
     fn same_room_at_both_ends() {
         for sc in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
-            let f = Fonts::new(sc);
+            let f = Fonts::new(sc).unwrap();
             for (name, state, live, trouble) in samples() {
                 let mut d = draw(&state, live, trouble, 1.0, 0.75, 2.3, (-9.0, -9.0), &f).expect("a pill");
                 let round_end = matches!(row(&state, live, trouble, 1.0).last(), Some(It::Button(..) | It::Close(_)));
@@ -953,9 +954,33 @@ mod tests {
         }
     }
 
+    /// The measured width is where the letters really end. (It once was too short on long lines: the last letter was cut,
+    /// and "can" read as "car". The check above cannot see that, a cut letter ends exactly at the edge.)
+    #[test]
+    fn letters_end_where_they_are_measured() {
+        let mut bad = Vec::new();
+        for sc in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            let f = Fonts::new(sc).unwrap();
+            for bold in [false, true] {
+                for s in ["Ok", "Open Settings", "so I was just asking you if you can", "Deepgram isn't answering, still recording", "kal milte hain yaar, matlab dekho main kya bol raha hoon", "The window is maximum, minimum, room, film, William, Illinois"] {
+                    let said = f.width(s, bold);
+                    let (w, h) = (said as i32 + 80, (40.0 * sc) as i32);
+                    let mut c = Canvas { pic: Sheet::new(w, h).unwrap(), ink: Sheet::new(w, h).unwrap() };
+                    c.text(&f, s, bold, 10.0, (h / 2) as f32 + f.base, (0.0, w as f32), |_| 0xFFFF_FFFF);
+                    let px = c.pic.px();
+                    let end = (0..w).rev().find(|x| (0..h).any(|y| px[(y * w + x) as usize] >> 24 > 40)).unwrap() + 1 - 10;
+                    if (end as f32) > said + 1.0 || (end as f32) < said - 3.0 * sc - 1.0 {
+                        bad.push(format!("{sc} {}: ends at {end}, measured {said}: {s}", if bold { "bold" } else { "" }));
+                    }
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{} wrong\n{}", bad.len(), bad.join("\n"));
+    }
+
     #[test]
     fn long_names_are_cut_and_ticker_never_grows() {
-        let f = Fonts::new(1.0);
+        let f = Fonts::new(1.0).unwrap();
         assert!(f.fit("Formal", 120.0) == "Formal");
         let cut = f.fit("Friendly but short, for the family group", 120.0);
         assert!(cut.ends_with('…') && f.width(&cut, false) <= 120.0);

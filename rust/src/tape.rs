@@ -23,6 +23,11 @@ pub struct Tape {
     len: usize,
     /// the loudest sample, 0 to 32767: tells a silent microphone from speech that was not understood
     pub peak: u16,
+    /// where the voice began, once there is one
+    pub voice: Option<usize>,
+    /// the quietest piece so far, and for how many bytes it has been a lot louder than that
+    quiet: u16,
+    louder: usize,
     /// what was spoken (Deepgram's language code) and the style asked for: the recording may go out hours later
     pub lang: &'static str,
     pub style: Option<String>,
@@ -81,7 +86,7 @@ impl Tape {
                 Err(e) => log(&format!("the disk would not take the recording ({e}): keeping it in memory")),
                 Ok(_) => {}
             }
-            return Tape { file: file.ok(), path, when, memory: Vec::new(), len: 0, peak: 0, lang, style };
+            return Tape { file: file.ok(), path, when, memory: Vec::new(), len: 0, peak: 0, voice: None, quiet: u16::MAX, louder: 0, lang, style };
         }
     }
 
@@ -100,11 +105,15 @@ impl Tape {
         while let Ok(n @ 1..) = file.read(&mut buf) {
             peak = peak.max(loudest(&buf[..n & !1]));
         }
-        Some(Tape { file: Some(file), path: path.to_path_buf(), when, memory: Vec::new(), len, peak, lang: lang.unwrap_or_else(crate::lang), style })
+        Some(Tape { file: Some(file), path: path.to_path_buf(), when, memory: Vec::new(), len, peak, voice: None, quiet: u16::MAX, louder: 0, lang: lang.unwrap_or_else(crate::lang), style })
     }
 
     pub fn push(&mut self, sound: &[u8]) {
-        self.peak = self.peak.max(loudest(sound));
+        let loud = loudest(sound);
+        self.peak = self.peak.max(loud);
+        if self.voice.is_none() {
+            self.listen_for_voice(loud, sound.len());
+        }
         if let Some(f) = &mut self.file {
             if f.seek(SeekFrom::Start((HEAD + self.len) as u64)).and_then(|_| f.write_all(sound)).is_err() {
                 // the disk is full: go on in memory with everything so far
@@ -117,6 +126,15 @@ impl Tape {
             self.memory.extend_from_slice(sound);
         }
         self.len += sound.len();
+    }
+
+    /// A voice: 80 ms at three times the quietest moment so far. The click of a key is shorter, a fan is always there.
+    fn listen_for_voice(&mut self, loud: u16, bytes: usize) {
+        self.louder = if loud > self.quiet.min(loud).saturating_mul(3).max(120) { self.louder + bytes } else { self.louder.saturating_sub(bytes) };
+        self.quiet = self.quiet.min(loud);
+        if self.louder >= 4 * 640 {
+            self.voice = Some((self.len + bytes).saturating_sub(self.louder));
+        }
     }
 
     /// Up to `max` bytes of sound from `from` on.

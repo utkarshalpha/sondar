@@ -19,11 +19,6 @@ like that, do not translate anything, and keep every Hindi word Hindi and every 
 exactly as spelled. Fix only English words that were spelled by sound (for example \"let\" meaning late, \"mitting\" meaning meeting), \
 obvious number glitches: a number heard twice, as a digit and as a word in English or Hindi (\"5 five:zero\", \"5 panch\", \"10 das\") -> just the digit (\"5\", \"10\"), capital letters and punctuation. Never use Devanagari or Urdu script.";
 
-const MIXED_NOTE: &str = "\nThey speak Hindi, English or a mix of both. The transcript may show Hindi in Devanagari or in Roman letters, \
-and English words in either. Always write the result in natural, fluent English: translate the Hindi, keep English words, names, \
-numbers and technical terms as they are, and keep the meaning, tone and every detail. Casual fillers like \"yaar\", \"bhai\", \"arre\", \
-\"accha\", \"matlab\" and \"na\" are not words to translate; drop them. Never leave Devanagari or Hindi words in the result.";
-
 const MODELS: [&str; 2] = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]; // the second has its own limit when the first is full
 
 /// Until when a model is full, as Groq said, and with which key: asking it sooner would only keep you waiting.
@@ -160,8 +155,7 @@ fn words_note() -> String {
 If a word in this list is itself a misspelling of a well-known name, write the real name: {}.", w.join(", "))
 }
 
-/// Your words, ready to paste. `lang` is Deepgram's: "hi" (Hinglish in English letters), "multi" (Hindi and English, written
-/// in English), "en". `style` as styles.rs names it ("formal", "prompt" or "u:<name>"), or none for the light clean-up.
+/// Your words, ready to paste. `lang` is Deepgram's: "hi" (Hinglish in English letters) or "en".
 pub fn write(heard: &str, lang: &str, style: Option<&str>) -> Written {
     let plain = roman(heard.trim());
     let on = crate::util::load_json("settings.json")["cleanup"].as_bool().unwrap_or(true);
@@ -175,7 +169,7 @@ pub fn write(heard: &str, lang: &str, style: Option<&str>) -> Written {
     }
     let mut failed = None;
     if let Some(style) = style {
-        match styled(&key, &plain, lang, style) {
+        match styled(&key, &plain, style) {
             Ok(text) => return Written { text, how: How::Styled },
             Err(No::Useless) => failed = Some(Why::NoAnswer), // the light clean-up may still work
             Err(no) => return Written { text: plain, how: How::Failed(no.why()) }, // it would fail the same way: do not wait again
@@ -191,15 +185,10 @@ pub fn write(heard: &str, lang: &str, style: Option<&str>) -> Written {
 }
 
 fn clean(key: &str, plain: &str, lang: &str) -> Result<String, No> {
-    let (prompt, effort) = match lang {
-        "hi" => (format!("{CLEANUP}{HINGLISH_NOTE}"), "low"),
-        "multi" => (format!("{}{MIXED_NOTE}", CLEANUP.replace(" and language;", ";")), "medium"),
-        _ => (CLEANUP.to_string(), "low"),
-    };
-    let prompt = format!("{prompt}{}", words_note());
+    let prompt = format!("{CLEANUP}{}{}", if lang == "hi" { HINGLISH_NOTE } else { "" }, words_note());
     let mut no = No::Silent;
     for model in MODELS {
-        match ask(key, model, &prompt, plain, effort, 8) {
+        match ask(key, model, &prompt, plain, "low", 8) {
             Ok(out) if fair(&out, plain, lang) => return Ok(roman(&out)),
             Ok(out) => {
                 log(&format!("clean-up not used: {} letters for {}", out.chars().count(), plain.chars().count()));
@@ -218,9 +207,9 @@ fn fair(out: &str, plain: &str, lang: &str) -> bool {
     a < b * if lang == "en" { 1.5 } else { 2.5 } + 20.0 && (b < 200.0 || a > b * 0.35)
 }
 
-fn styled(key: &str, plain: &str, lang: &str, style: &str) -> Result<String, No> {
+fn styled(key: &str, plain: &str, style: &str) -> Result<String, No> {
     let own;
-    let (base, mut times, extra) = match style.strip_prefix("u:") {
+    let (base, times, extra) = match style.strip_prefix("u:") {
         Some(name) => {
             let rules = crate::styles::mine().into_iter().find(|(n, _)| n == name).map(|(_, r)| r).ok_or(No::Useless)?; // it was removed
             let rules: String = rules.chars().take(600).collect();
@@ -230,11 +219,7 @@ fn styled(key: &str, plain: &str, lang: &str, style: &str) -> Result<String, No>
         None if style == "prompt" => (crate::styles::PROMPT, 3.0, 400.0),
         None => (crate::styles::FORMAL, 2.0, 160.0),
     };
-    let mut prompt = format!("{base}{}", words_note());
-    if lang == "multi" {
-        times += 1.0;
-        prompt.push_str(MIXED_NOTE);
-    }
+    let prompt = format!("{base}{}", words_note());
     // the main model thinks a little; the backup model thinks briefly (thinking longer, it went round in circles and answered nothing)
     let mut no = No::Useless;
     for (model, effort) in [(MODELS[0], "medium"), (MODELS[0], "low"), (MODELS[1], "low")] {

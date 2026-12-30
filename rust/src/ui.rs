@@ -166,9 +166,9 @@ slint::slint! {
         gap: 4px; border-radius: 4px;
         clicked => { root.flipped(!root.on); }
         HorizontalLayout { spacing: 16px;
-            VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
-                Text { text: root.label; font-size: 14px; font-weight: 600; color: root.enabled ? T.ink : T.sub; wrap: word-wrap; }
-                Text { text: root.what; font-size: 13px; color: T.sub; wrap: word-wrap; }
+            VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1; padding-top: 6px; padding-bottom: 6px;
+                Text { text: root.label; font-size: 14px; font-weight: 700; color: root.enabled ? T.ink : T.sub; wrap: word-wrap; }
+                Text { text: root.what; font-size: 12px; color: T.sub; wrap: word-wrap; }
             }
             VerticalLayout { alignment: center;
                 Rectangle { width: 40px; height: 22px; border-radius: 11px; opacity: root.enabled ? 1 : 0.5;
@@ -273,7 +273,6 @@ slint::slint! {
     component KeyBox inherits VerticalLayout {
         in property <string> name;
         in property <string> what;
-        in property <string> missing;       // what to say when there is no key yet
         in property <bool> needed;
         in property <string> saved;
         in property <bool> replacing;       // there is one, and you want another
@@ -288,27 +287,51 @@ slint::slint! {
         callback get;
         callback replace(bool);
         spacing: 8px;
-        HorizontalLayout { spacing: 8px;
-            VerticalLayout { alignment: center; spacing: 2px; horizontal-stretch: 1;
-                HorizontalLayout { spacing: 8px;
-                    Text { text: root.name; font-size: 14px; font-weight: 600; color: T.ink; }
-                    Text { text: root.saved == "" ? root.missing : "Saved: " + root.saved; font-size: 13px; color: root.saved == "" && root.needed ? T.bad : T.sub;
-                        vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
-                }
-                Text { text: root.what; font-size: 13px; color: T.sub; wrap: word-wrap; }
-            }
-            if root.saved == "" || root.replacing: VerticalLayout { alignment: center; Btn { label: root.saved == "" ? "Get a key" : "Get a new key";
-                look: root.needed && root.saved == "" && !root.sent && root.draft == "" ? 1 : 0; clicked => { root.sent = true; root.get(); } } }
-            if root.saved != "": VerticalLayout { alignment: center; Btn { label: root.replacing ? "Cancel" : "Replace"; enabled: root.replacing || !root.wait;
-                take: root.take; clicked => { root.replace(!root.replacing); } } }
+        HorizontalLayout { spacing: 8px; height: 28px;
+            Text { text: root.name; font-size: 14px; font-weight: 700; color: T.ink; vertical-alignment: center; }
+            Text { text: root.saved == "" ? "Not added yet" : "Saved:  " + root.saved; font-size: 12.5px; color: root.saved == "" ? T.bad : T.sub;
+                vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            if root.saved == "" || root.replacing: Btn { label: root.saved == "" ? "Get a free key" : "Get a new key";
+                look: root.needed && root.saved == "" && !root.sent && root.draft == "" ? 1 : 0; clicked => { root.sent = true; root.get(); } }
+            if root.saved != "": Btn { label: root.replacing ? "Cancel" : "Replace"; enabled: root.replacing || !root.wait;
+                take: root.take; clicked => { root.replace(!root.replacing); } }
         }
+        Text { text: root.what; font-size: 12px; color: T.sub; wrap: word-wrap; }
         if root.saved == "" || root.replacing: HorizontalLayout { spacing: 8px;
             Field { hint: "Paste your " + (root.replacing ? "new " : "") + root.name + " key here"; secret: true;
                 horizontal-stretch: 1; text <=> root.draft; entered => { root.save(); } edited => { root.msg = ""; } init => { if (root.replacing) { self.focus(); } } }
-            Btn { width: 88px; height: 36px; look: root.sent || root.draft != "" ? 1 : 0; enabled: !root.busy;
+            Btn { width: 96px; height: 36px; look: root.sent || root.draft != "" ? 1 : 0; enabled: !root.busy;
                 label: root.busy ? "Checking" : root.draft == "" ? "Paste" : "Save"; clicked => { root.save(); } }
         }
-        if root.msg != "": Text { text: root.msg; font-size: 13px; font-weight: 600; color: root.ok ? T.ok : T.bad; wrap: word-wrap; }
+        if root.msg != "": Text { text: root.msg; font-size: 12px; font-weight: 600; color: root.ok ? T.ok : T.bad; wrap: word-wrap; }
+    }
+    // one line: what it is, what it says, and maybe a button
+    component Fact inherits HorizontalLayout {
+        in property <string> name;
+        in property <string> says;
+        in property <string> action;
+        callback act;
+        spacing: 10px; height: root.action == "" ? 24px : 28px;
+        Text { text: root.name; width: 120px; font-size: 12px; color: T.sub; vertical-alignment: center; }
+        Text { text: root.says; font-size: 13.5px; font-weight: 600; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        if root.action != "": Btn { label: root.action; clicked => { root.act(); } }
+    }
+    component AboutRow inherits HorizontalLayout {
+        in property <string> label;
+        in property <string> action;
+        callback act;
+        spacing: 10px; height: 30px;
+        Text { text: root.label; font-size: 13.5px; color: T.ink; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        VerticalLayout { alignment: center; Btn { label: root.action; clicked => { root.act(); } } }
+    }
+    // one of a few to pick from
+    component Pick inherits Tap {
+        in property <string> label;
+        in property <bool> on;
+        height: 36px; border-radius: 9px;
+        min-width: name.preferred-width + 12px; preferred-width: max(104px, name.preferred-width + 24px); max-width: max(104px, name.preferred-width + 24px);
+        background: root.on ? T.blue : root.down ? T.chipdown : root.hot ? T.chiphover : T.chip;
+        name := Text { text: root.label; font-size: 13.5px; font-weight: 700; color: root.on ? #ffffff : T.ink; }
     }
 
     // ------------------------------------------------------------------ pages
@@ -528,9 +551,7 @@ slint::slint! {
         in property <string> saved;
         in property <string> month;
         in property <string> groq-left;
-        in property <string> groq-when;
         in property <string> balance;
-        in property <string> balance-note;
         // History
         in property <[Item]> recent;
         in property <[Item]> history;
@@ -575,7 +596,6 @@ slint::slint! {
         in property <bool> dg-busy;
         in property <bool> groq-busy;
         in property <string> speak: "en";
-        in property <string> speak-note;
         in property <bool> cleanup;
         in property <bool> only-me;
         in property <bool> pill-words;
@@ -802,7 +822,7 @@ slint::slint! {
                     // ------------------------------------------------ Styles
                     if root.page == 2: Page { title: "Styles"; form: root.making;
                         note: (!root.cleans ? "Ctrl + Win pastes what you say as it is. Ctrl + Shift + Win writes it in the style you pick."
-                            : (root.speak == "mixed" ? "Ctrl + Win cleans up what you say and writes it in English." : "Ctrl + Win cleans up what you say, in the language you spoke.") + " Ctrl + Shift + Win also writes it in the style you pick.")
+                            : "Ctrl + Win cleans up what you say, in the language you spoke. Ctrl + Shift + Win also writes it in the style you pick.")
                             + (root.style-gone ? "\nThe style you used before is not there any more. Formal is used now." : "");
                         if root.no-groq: Card {
                             Row { label: "Styles need a Groq key"; what: "It is free within daily limits."; action: "Add key"; act => { root.visit(4); } }
@@ -888,14 +908,11 @@ slint::slint! {
 
                     // ------------------------------------------------ Usage
                     if root.page == 5: Page { title: "Usage";
-                        Card {
-                            Row { label: root.week + " in the last 7 days"; what: root.saved == "" ? "" : "About " + root.saved + ", if you type 40 words a minute and speak 150."; }
-                            Line { }
-                            Row { label: root.month + " spoken this month"; }
-                            Line { }
-                            Row { label: "Groq: " + root.groq-left; what: root.groq-when; }
-                            Line { }
-                            Row { label: "Deepgram: " + root.balance; what: root.balance-note; action: "Open Deepgram"; act => { root.go("https://console.deepgram.com/"); } }
+                        Card { title: "This week and this month"; tight: true;
+                            Fact { name: "This week"; says: root.week + (root.saved == "" ? "" : ", " + root.saved); }
+                            Fact { name: "This month"; says: root.month + " spoken"; }
+                            Fact { name: "Groq today"; says: root.groq-left; }
+                            Fact { name: "Deepgram credit"; says: root.balance; action: "Open"; act => { root.go("https://console.deepgram.com/"); } }
                         }
                     }
 
@@ -907,73 +924,76 @@ slint::slint! {
                             Text { text: "1.  Get a Deepgram key, copy it, and press Paste below.\n2.  Press Ctrl + Win anywhere and talk.\n3.  Press them again. Your words are pasted where your cursor is.";
                                 font-size: 14px; color: T.ink; wrap: word-wrap; line-height-factor: 1.2; }
                         }
-                        Card { title: "Keys";
-                            Text { text: "Sondar uses two online services with your own accounts there. A key is like a password that an account gives you for Sondar. Your keys are locked to your Windows account on this PC."; font-size: 13px; color: T.sub; wrap: word-wrap; }
-                            KeyBox { name: "Deepgram"; missing: "Needed"; needed: true; what: root.no-dg ? "Turns your voice into text. New accounts get free credit, after that you pay Deepgram for what you use." : "Turns your voice into text.";
+                        Card { title: "Keys"; tight: true;
+                            Text { text: "Sondar uses your own keys. They are saved only on this PC."; font-size: 12.5px; color: T.sub; wrap: word-wrap; }
+                            KeyBox { name: "Deepgram"; needed: true; what: "Turns your voice into text. A new account gets free credit, enough for many hours of talking.";
                                 saved: root.dg-saved; msg <=> root.dg-msg; ok: root.dg-ok; busy: root.dg-busy; draft <=> root.dg-draft;
                                 replacing: root.replacing == "deepgram"; wait: root.checking; take: root.back-to == "deepgram"; replace(yes) => { if (yes) { root.replace("deepgram"); } else { root.back(); } }
                                 save => { root.save-key("deepgram"); } get => { root.go("https://console.deepgram.com/signup"); } }
                             Line { }
-                            KeyBox { name: "Groq"; missing: "Not added yet"; what: root.no-groq ? "Cleans up your words and writes the styles. Free within daily limits. Without it your words are pasted as you said them." : "Cleans up your words and writes the styles.";
+                            KeyBox { name: "Groq"; what: "Cleans up what you say and writes every style. Free to get, and needed for Sondar to work well.";
                                 saved: root.groq-saved; msg <=> root.groq-msg; ok: root.groq-ok; busy: root.groq-busy; draft <=> root.groq-draft;
                                 replacing: root.replacing == "groq"; wait: root.checking; take: root.back-to == "groq"; replace(yes) => { if (yes) { root.replace("groq"); } else { root.back(); } }
                                 save => { root.save-key("groq"); } get => { root.go("https://console.groq.com/keys"); } }
                         }
-                        Rectangle { border-radius: 12px; background: T.card; border-width: 1px; border-color: T.edge; clip: true;
-                            VerticalLayout {
-                                VerticalLayout { padding: 16px; padding-bottom: 8px; Text { text: "You speak"; font-size: 17px; font-weight: 700; color: T.ink; } }
-                                Choice { name: "English"; what: "Written as English."; column: 112px; first: true; on: root.speak == "en"; clicked => { root.set-text("speak", "en"); } }
-                                Choice { name: "Hinglish"; what: "Hindi mixed with English, in English letters: kal subah milte hain."; column: 112px; on: root.speak == "hinglish"; clicked => { root.set-text("speak", "hinglish"); } }
-                                Choice { name: "Hindi to English"; what: root.no-groq ? "Speak Hindi, English or both. Sondar writes English. Needs a Groq key." : "Speak Hindi, English or both. Sondar writes English."; column: 112px; on: root.speak == "mixed"; clicked => { root.set-text("speak", "mixed"); } }
-                                if root.speak-note != "": VerticalLayout { padding: 16px; padding-top: 0px; padding-left: 46px; Text { text: root.speak-note; font-size: 13px; font-weight: 600; color: T.bad; wrap: word-wrap; } }
-                                Line { }
-                                Row { padding: 16px; label: "Microphone"; what: "Sondar listens to the one Windows uses."; action: "Sound settings"; act => { root.go("ms-settings:sound"); } }
-                            }
-                        }
-                        Card { title: "How Sondar behaves";
-                            Switch { label: "Clean up what I say"; what: root.no-groq ? "Takes out filler words and fixes small mistakes. Needs a Groq key." : "Takes out filler words and fixes small mistakes. Off: your words are pasted as you said them.";
+                        Card { title: "How Sondar behaves"; tight: true;
+                            Switch { label: "Clean up what I say"; what: root.no-groq ? "Needs a Groq key. Until then your words go out exactly as heard." : "Ctrl + Win removes fillers and fixes mistakes. Off: your words go out exactly as heard. Styles always clean up.";
                                 enabled: !root.no-groq; on: root.cleans; flipped(v) => { root.set-flag("cleanup", v); } }
+                            Switch { label: "Show words in the pill"; what: "Your words appear in the pill as you speak. Off: only the moving bars.";
+                                on: root.pill-words; flipped(v) => { root.set-flag("pill_words", v); } }
                             Switch { label: "Only the main voice"; what: "When one person says most of the words, the others are left out. History shows what was left out.";
                                 on: root.only-me; flipped(v) => { root.set-flag("my_voice_only", v); } }
-                            Switch { label: "Show my words while I speak"; what: "At the bottom of the screen. Off: only the moving bars.";
-                                on: root.pill-words; flipped(v) => { root.set-flag("pill_words", v); } }
                             Switch { label: "Start with Windows"; what: "Sondar waits quietly in the background, ready for Ctrl + Win.";
                                 on: root.with-windows; flipped(v) => { root.set-flag("with windows", v); } }
                         }
-                        if !T.solid: Card { title: "Look";      // without glass there is nothing to choose
-                            Text { text: "How much of what is behind Sondar shows through. Dark or light mode follows Windows."; font-size: 13px; color: T.sub; wrap: word-wrap; }
+                        if !T.solid: Card { title: "Look"; tight: true;      // without glass there is nothing to choose
+                            Text { text: "How much of what is behind Sondar shows through"; font-size: 12.5px; color: T.sub; wrap: word-wrap; }
                             HorizontalLayout { spacing: 8px;
-                                for g[i] in ["Clear", "Soft", "Balanced", "Frosted"]: pane := Tap { height: 36px; border-radius: 8px; horizontal-stretch: 1; preferred-width: 80px; max-width: 120px;
-                                    background: T.glass == i ? T.blue : self.down ? T.chipdown : self.hot ? T.chiphover : T.chip;
-                                    clicked => { root.set-glass(i); }
-                                    Text { text: g; font-size: 13px; font-weight: 600; color: T.glass == i ? #ffffff : T.ink; }
+                                for g[i] in ["Clear", "Light", "Balanced", "Frosted"]: Pick { label: g; on: T.glass == i; clicked => { root.set-glass(i); } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            Text { text: "Light or dark follows Windows."; font-size: 11.5px; color: T.sub; }
+                        }
+                        Card { title: "Setup"; tight: true;
+                            HorizontalLayout { spacing: 10px;
+                                Text { text: "You speak"; width: 120px; font-size: 12px; color: T.sub; vertical-alignment: center; }
+                                HorizontalLayout { spacing: 8px; horizontal-stretch: 1;
+                                    Pick { label: "English"; on: root.speak == "en"; clicked => { root.set-text("speak", "en"); } }
+                                    Pick { label: "Hinglish"; on: root.speak == "hinglish"; clicked => { root.set-text("speak", "hinglish"); } }
+                                    Rectangle { horizontal-stretch: 1; }
                                 }
-                                Rectangle { horizontal-stretch: 0; }
+                            }
+                            HorizontalLayout { padding-left: 130px;
+                                Text { font-size: 12px; color: T.sub; wrap: word-wrap;
+                                    text: root.speak == "hinglish" ? "Hindi mixed with English, in English letters: kal subah milte hain." : "Written as English."; }
+                            }
+                            Fact { name: "Shortcut"; says: "Ctrl + Win"; }
+                            Fact { name: "Microphone"; says: "Windows default"; action: "Sound settings"; act => { root.go("ms-settings:sound"); } }
+                            Fact { name: "Clean-up"; says: root.no-groq ? "Off: no Groq key" : root.cleans ? "On" : "Off"; }
+                        }
+                        Card { title: "Where your words go"; tight: true;
+                            HorizontalLayout { spacing: 16px;
+                                Text { text: "Your voice goes to Deepgram, the text to Groq, and your Dictionary words can go along. History, keys and settings stay on this PC. No account, no tracking.";
+                                    font-size: 12.5px; color: T.sub; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+                                VerticalLayout { alignment: center; Btn { label: "Privacy policy"; clicked => { root.go("https://github.com/utkarshalpha/sondar/blob/main/PRIVACY.md"); } } }
                             }
                         }
-                        Card { title: "Where your words go";
-                            for says in [
-                                "Your voice goes to Deepgram, to its servers in America or Europe, whichever answer faster. Sondar asks them not to keep it.",
-                                "The text goes to Groq when clean-up is on or you use a style. If the style is your own, what you wrote for it goes along.",
-                                "Your Dictionary words can go along to both, so that names are spelled right.",
-                                "Sondar may open a line to Deepgram before you speak, so that your first words come fast. No sound goes over it until you press Ctrl + Win.",
-                                "Your last words also stay on the clipboard, in place of what you had copied.",
-                                "Your history and settings are kept only on this PC. The sound of your last dictation, and of any that could not be written, is stored here too. Sondar has no account and no tracking.",
-                            ]: Text { text: says; max-width: 500px; font-size: 14px; color: T.ink; wrap: word-wrap; }
-                            HorizontalLayout { alignment: start; Btn { label: "Privacy policy"; clicked => { root.go("https://github.com/utkarshalpha/sondar/blob/main/PRIVACY.md"); } } }
-                        }
-                        Card { title: "About";
-                            Text { text: "Sondar is built in Rust, so it needs very little memory."; font-size: 14px; color: T.ink; wrap: word-wrap; }
+                        Card { title: "About"; tight: true;
+                            HorizontalLayout { spacing: 10px;
+                                VerticalLayout { alignment: center; horizontal-stretch: 1;
+                                    Text { text: "Sondar " + root.version; font-size: 14px; font-weight: 700; color: T.ink; }
+                                    Text { text: "Free and open source, MIT licence"; font-size: 12px; color: T.sub; } }
+                                VerticalLayout { alignment: center; Btn { label: "All versions"; clicked => { root.go("https://github.com/utkarshalpha/sondar/releases"); } } }
+                            }
                             HorizontalLayout { spacing: 16px;
                                 Stat { number: root.running ? root.ram : "Off"; what: root.running ? "in the background, waiting for Ctrl + Win" : "in the background. Ctrl + Win does nothing until you start it"; }
                                 Stat { number: root.own-ram; what: "this window, all given back when you close it"; }
                             }
                             Line { }
-                            Row { label: "Sondar " + root.version; what: "Free and open source, MIT licence"; action: "All versions"; act => { root.go("https://github.com/utkarshalpha/sondar/releases"); } }
-                            Row { label: "Something not working?"; action: "Report it"; act => { root.go("https://github.com/utkarshalpha/sondar/issues"); } }
-                            Row { label: "Share Sondar with a friend"; action: root.link-copied ? "Copied" : "Copy link"; act => { root.link-copied = root.copy-link(); } }
-                            Row { label: "Made with Slint and other open-source work"; action: "Licences"; act => { root.licences(); } }
-                            Row { label: "Made by Utkarsh Tiwari"; action: "GitHub"; act => { root.go("https://github.com/utkarshalpha"); } }
+                            AboutRow { label: "Made by Utkarsh Tiwari"; action: "GitHub"; act => { root.go("https://github.com/utkarshalpha"); } }
+                            AboutRow { label: "Something not working?"; action: "Report it"; act => { root.go("https://github.com/utkarshalpha/sondar/issues"); } }
+                            AboutRow { label: "Share Sondar with a friend"; action: root.link-copied ? "Copied" : "Copy link"; act => { root.link-copied = root.copy-link(); } }
+                            AboutRow { label: "Made with Slint and other open-source work"; action: "Licences"; act => { root.licences(); } }
                         }
                     }
 

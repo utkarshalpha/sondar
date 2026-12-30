@@ -96,7 +96,7 @@ impl Tape {
         let name = path.file_stem()?.to_str()?.to_string();
         let when = name.split(' ').take(2).collect::<Vec<_>>().join(" ");
         let mut parts = name.split(' ').skip(2);
-        let lang = parts.next().and_then(|l| ["hi", "multi", "en"].into_iter().find(|x| *x == l));
+        let lang = parts.next().and_then(|l| ["hi", "en"].into_iter().find(|x| *x == l));
         let style = parts.next().and_then(unsafe_).filter(|s| s != "clean");
         let mut file = File::options().read(true).write(true).open(path).ok()?;
         let len = (file.metadata().ok()?.len() as usize).checked_sub(HEAD)? & !1;

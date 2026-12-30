@@ -444,7 +444,6 @@ fn undo_word(app: &App) {
 fn show_settings(app: &App) {
     let s = util::load_json("settings.json");
     let on = |name: &str| s[name].as_bool().unwrap_or(true);
-    let speak = s["speak"].as_str().filter(|v| matches!(*v, "hinglish" | "mixed")).unwrap_or("en");
     let saved = |name| masked(&util::key(name)).into();
     app.set_dg_saved(saved("deepgram"));
     app.set_groq_saved(saved("groq"));
@@ -453,12 +452,7 @@ fn show_settings(app: &App) {
     app.set_only_me(on("my_voice_only"));
     app.set_pill_words(on("pill_words"));
     app.set_with_windows(install::starts_with_windows());
-    app.set_speak(speak.into());
-    app.set_speak_note(match (speak, app.get_groq_saved().is_empty(), on("cleanup")) {
-        ("mixed", true, _) => "This needs a Groq key. Until then your words stay as you say them, in English letters.",
-        ("mixed", _, false) => "This needs \"Clean up what I say\", which is off. Your words stay as you say them, in English letters.",
-        _ => "",
-    }.into());
+    app.set_speak(if s["speak"].as_str().unwrap_or("en") == "en" { "en" } else { "hinglish" }.into());
     show_words(app); // the language decides what the words are good for
 }
 
@@ -596,29 +590,14 @@ fn show_groq(app: &App) {
     let u = util::load_json("groq-usage.json");
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let age = now.saturating_sub(u["at"].as_u64().unwrap_or(0));
-    let (text, when) = match (u["left"].as_i64(), u["limit"].as_i64()) {
-        _ if util::key("groq").is_empty() => ("no key yet".into(), String::new()),
+    app.set_groq_left(match (u["left"].as_i64(), u["limit"].as_i64()) {
+        _ if util::key("groq").is_empty() => "Add your Groq key first".into(),
         (Some(left @ 0..), Some(limit @ 1..)) if age < 86_400 => {
-            let what = if u["model"].as_str().unwrap_or("").contains("120b") {
-                ". A clean-up or a style takes one use, sometimes more."
-            } else {
-                ", for Groq's second model. Sondar asks it when the first one cannot answer."
-            };
-            (format!("{} of {} daily uses left", grouped(left as usize), grouped(limit as usize)), as_of(age) + what)
+            let second = if u["model"].as_str().unwrap_or("").contains("120b") { "" } else { " on the backup model" };
+            format!("{left} of {limit} free clean-ups left{second}").into()
         }
-        _ => ("not used in the last 24 hours".into(), String::new()),
-    };
-    app.set_groq_left(text.into());
-    app.set_groq_when(when.into());
-}
-
-/// The time it was `age` seconds ago, within the last day.
-fn as_of(age: u64) -> String {
-    let (.., h, m) = history::now();
-    let at = (h * 60 + m) as i64 - (age / 60) as i64;
-    let day = if at < 0 { "yesterday " } else { "" };
-    let at = at.rem_euclid(24 * 60);
-    format!("As of {day}{:02}:{:02}", at / 60, at % 60)
+        _ => "Not used yet today".into(),
+    });
 }
 
 thread_local! {
@@ -630,38 +609,33 @@ thread_local! {
 fn see_balance(app: &App) {
     let key = util::key("deepgram");
     if key.is_empty() {
-        app.set_balance("no key yet".into());
-        app.set_balance_note("Add one in Settings.".into());
-        return;
+        return app.set_balance("Add your Deepgram key first".into());
     }
     if ASKED.with_borrow(|a| a.as_ref().is_some_and(|(k, at)| *k == key && at.elapsed() < Duration::from_secs(60))) {
         return;
     }
     ASKED.set(Some((key.clone(), Instant::now())));
-    app.set_balance("asking for your credit".into());
-    app.set_balance_note("This can take a few seconds.".into());
+    app.set_balance("Checking...".into());
     thread::spawn(move || {
         let answer = balance(&key);
         window::later(move || page(|a| {
             if ASKED.with_borrow(|now| now.as_ref().is_none_or(|(k, _)| *k != key)) {
                 return; // there is another key by now
             }
-            let (text, note) = answer.unwrap_or_else(|| {
+            a.set_balance(answer.unwrap_or_else(|| {
                 ASKED.take(); // the next time you come here it tries again
-                ("the credit could not be read".into(), "Check your internet, then open this page again.")
-            });
-            a.set_balance(text.into());
-            a.set_balance_note(if note.is_empty() { as_of(0) + "." } else { note.into() }.into());
+                "Can't check right now".into()
+            }).into());
         }));
     });
 }
 
-/// None: no answer. No second line: this was the credit a moment ago.
-fn balance(key: &str) -> Option<(String, &'static str)> {
-    let hidden = Some(("your key can't show the credit".into(), "You can see it on Deepgram's page."));
+/// None: no answer.
+fn balance(key: &str) -> Option<String> {
+    let hidden = || Some("This key can't read the balance".to_string());
     let refused = |code| match code {
-        401 => Some(("this key is refused".into(), "Put a new one in Settings.")),
-        403 => hidden.clone(),
+        401 => Some("Deepgram refuses this key. Put a new one in Settings.".to_string()),
+        403 => hidden(),
         _ => None,
     };
     let ask = |url: &str| match ureq::get(url).timeout(WAIT).set("Authorization", &format!("Token {key}")).call() {
@@ -673,7 +647,7 @@ fn balance(key: &str) -> Option<(String, &'static str)> {
         Ok(v) => v,
         Err(code) => return refused(code),
     };
-    let Some(id) = projects["projects"][0]["project_id"].as_str() else { return hidden };
+    let Some(id) = projects["projects"][0]["project_id"].as_str() else { return hidden() };
     let v = match ask(&format!("https://api.deepgram.com/v1/projects/{id}/balances")) {
         Ok(v) => v,
         Err(code) => return refused(code),
@@ -681,9 +655,9 @@ fn balance(key: &str) -> Option<(String, &'static str)> {
     let all = v["balances"].as_array().map(Vec::as_slice).unwrap_or_default();
     let amount: f64 = all.iter().filter_map(|b| b["amount"].as_f64()).sum();
     Some(match all.first().map(|b| b["units"].as_str().unwrap_or("usd")) {
-        None => ("no credit on this account".into(), "You can see your plan on Deepgram's page."),
-        Some(unit) if unit.eq_ignore_ascii_case("usd") => (format!("${amount:.2} left"), ""),
-        Some(unit) => (format!("{amount:.0} {unit} left"), ""),
+        None => "No credit on this account".into(),
+        Some(unit) if unit.eq_ignore_ascii_case("usd") => format!("${amount:.2} left"),
+        Some(unit) => format!("{amount:.0} {unit} left"),
     })
 }
 

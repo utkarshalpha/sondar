@@ -240,8 +240,7 @@ fn microphone_off(mic: Option<audio::Mic>) {
 /// What you speak, from Settings: Deepgram's language code.
 fn lang() -> &'static str {
     match util::load_json("settings.json")["speak"].as_str().unwrap_or("en") {
-        "hinglish" => "hi",
-        "mixed" => "multi",
+        "hinglish" | "mixed" => "hi", // "mixed" is from version 1
         _ => "en",
     }
 }

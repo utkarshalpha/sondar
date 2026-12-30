@@ -12,8 +12,8 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 | 1 | The pill: same room at both ends, short messages, waits when the internet drops | done |
 | 2 | The window: Home, where everything fits, and History, which can be deleted and says what happened | done |
 | 3 | The window: Styles, where deleting asks first, and Dictionary, where a long list can be scrolled and Undo brings a word back | done |
-| 4 | The window: Settings and Usage | now |
-| 5 | Setup that asks first, and removes itself cleanly | next |
+| 4 | The window: Settings, where the language can be picked, and Usage | done |
+| 5 | Setup that asks first, and removes itself cleanly | now |
 | 6 | README, privacy policy, licence notices, code signing files | next |
 | 7 | Film | next |
 | 8 | Full test, then release 2.0 | waits for a yes |
@@ -25,7 +25,7 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 - [x] Log is capped, and never holds your words
 - [x] Deepgram is told not to keep the audio for training
 - [ ] Setup asks first; uninstall leaves nothing behind
-- [ ] Language can be chosen, history can be cleared, start with Windows can be switched off
+- [x] Language can be chosen, history can be cleared, start with Windows can be switched off
 - [ ] Notices for every library inside, "Made with Slint" beside the download link
 - [ ] Privacy policy, shown during setup
 - [ ] Code signing: SignPath Foundation, free for open source. They sign projects that have already released, so 2.0 goes out unsigned first
@@ -175,4 +175,5 @@ exe              about 7.3 MB
 - Correcting a style does not switch you to it any more. The examples are in English when Sondar is set to English, and without a Groq key the page says that styles need one.
 - What a style is for is written in one place now, so Home and Styles always say the same.
 - Every divider is equally thin, at every screen size.
-- Usage and Settings open in the new window too; how they look is the next step.
+- Settings and Usage look as before. New: the language can be picked, "Only the main voice" and "Start with Windows" have a switch, a saved key takes one line and Replace opens the box. Settings says where your words go and how much memory Sondar uses; Usage says how long you spoke this month.
+- Two languages: English and Hinglish. The third one, which wrote Hindi as English, is gone, because the styles do that. Whoever had it gets Hinglish.

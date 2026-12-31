@@ -14,9 +14,9 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 | 3 | The window: Styles, where deleting asks first, and Dictionary, where a long list can be scrolled and Undo brings a word back | done |
 | 4 | The window: Settings, where the language can be picked, and Usage | done |
 | 5 | Setup that asks first, and removes itself cleanly | done |
-| 6 | README, privacy policy, licence notices, code signing files | next |
-| 7 | Film | next |
-| 8 | Full test (now), then release 2.0 | waits for a yes |
+| 6 | README, privacy policy, licence notices | done |
+| 7 | Full test: 87 of 87 passed | done |
+| 8 | Film, then release 2.0 | waits for a yes |
 
 ## Before the release
 
@@ -24,10 +24,11 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 - [x] Runs on a PC without Visual C++ installed
 - [x] Log is capped, and never holds your words
 - [x] Deepgram is told not to keep the audio for training
-- [ ] Setup asks first; uninstall leaves nothing behind
+- [x] Setup asks first; uninstall leaves nothing behind
 - [x] Language can be chosen, history can be cleared, start with Windows can be switched off
-- [ ] Notices for every library inside, "Made with Slint" beside the download link
-- [ ] Privacy policy, shown during setup
+- [x] Notices for every library inside, in the app and in the repository
+- [ ] "Made with Slint" beside the download link (comes with the new README, together with the release)
+- [x] Privacy policy, linked in setup and in Settings
 - [ ] Code signing: SignPath Foundation, free for open source. They sign projects that have already released, so 2.0 goes out unsigned first
 
 Not in 2.0: sign-in, meeting notes, automatic updates.
@@ -178,3 +179,14 @@ exe              about 7.3 MB
 - Settings and Usage look as before. New: the language can be picked, "Only the main voice" and "Start with Windows" have a switch, a saved key takes one line and Replace opens the box. Settings says where your words go and how much memory Sondar uses; Usage says how long you spoke this month.
 - Two languages: English and Hinglish. The third one, which wrote Hindi as English, is gone, because the styles do that. Whoever had it gets Hinglish.
 - Setup has a window now and asks before it installs, updates or removes. The Sondar that is there stays as it is until the new one has arrived whole. Removing keeps your settings, keys and history unless you choose to delete them.
+
+## 2026-12-31 (night): the full test
+- 87 of 87 passed on the finished file: 40 of the project's own checks, 19 for installing, updating and removing, 14 for the window, 14 for talking (internet gone, Esc, PC locked, microphone pulled out, two at once). The talking tests passed on Deepgram's European and American servers.
+- Found and fixed on the way:
+  - A dictation could be written a second time when its last recording was open in a player.
+  - Dictionary words did not reach the speech engine in Hinglish. They do now. That helps with names, but it is not a guarantee: the engine itself hears the same clip differently from time to time.
+  - A Dictionary with many long names would have stopped every dictation, because the speech engine refuses too many words. Now never more go along than it takes.
+  - Opening setup and pressing Cancel locked the keys of version 1, so that version 1 could not read them any more.
+  - Right after a start, the window said for two seconds that Sondar is off.
+- Memory, private: 3 MB after a start, 4 to 6 MB over 60 real dictations, 7 MB for the window while it is open.
+- Not tested yet: Windows 10, other real screens (only drawn at 100 to 200 %), a full disk, a PC that really goes to sleep while you talk.

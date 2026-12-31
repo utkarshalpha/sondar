@@ -1,8 +1,8 @@
 # Sondar: road to production
 
-Updated every chat. Last update: 2026-12-31.
+Last update: 31 December 2026.
 
-Sondar 2.0 is the native Windows app, written in Rust. The release page still has the old Python app (1.0.3).
+Sondar is a native Windows app now, written in Rust. The release page still has the old Python app (1.0.3).
 
 One phase at a time: build it, show it, get the yes. Only then the next one. Everything is tested together, once, before the release.
 
@@ -16,7 +16,7 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 | 5 | Setup that asks first, and removes itself cleanly | done |
 | 6 | README, privacy policy, licence notices | done |
 | 7 | Full test: 87 of 87 passed | done |
-| 8 | Film, then release 2.0 | waits for a yes |
+| 8 | Film, website and release | waits for a yes |
 
 ## Before the release
 
@@ -29,14 +29,14 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 - [x] Notices for every library inside, in the app and in the repository
 - [ ] "Made with Slint" beside the download link (comes with the new README, together with the release)
 - [x] Privacy policy, linked in setup and in Settings
-- [ ] Code signing: SignPath Foundation, free for open source. They sign projects that have already released, so 2.0 goes out unsigned first
+- [ ] Code signing: SignPath Foundation, free for open source. They sign projects that have already released, so this version goes out unsigned first
 
-Not in 2.0: sign-in, meeting notes, automatic updates.
+Not in it: sign-in, meeting notes, automatic updates.
 
 ## Log
 
-- 2026-12-28: Rust slice 1 built (388 KB, 1.4 MB idle). Fixed Python build installed (no more Urdu). Progress board now in every chat with a Project map.
-- 2026-12-28: Gen Z mode added and tested. Framework research done. LogoLoom (logo tool) installed in `Documents\Sondar Plans\logo-tools`.
+- 2026-12-28: Rust slice 1 built (388 KB, 1.4 MB idle). Fixed Python build installed (no more Urdu).
+- 2026-12-28: Gen Z mode added and tested. Framework research done.
 - 2026-12-17: Hinglish in English letters, old logo back (17bb703).
 
 ## 2026-12-29
@@ -59,7 +59,7 @@ exe              about 7.3 MB
 - "This week" chart shows the words on each bar; the old "Clean · always on" strip is now a Shortcuts card (Ctrl+Win clean, Ctrl+Shift+Win with a Formal / Prompt / Gen Z switch, Esc cancel).
 - Setup moved to Settings. Dictionary hint uses neutral examples.
 - Pill: no timer, sits higher, its glass follows the Settings > Look choice.
-- Six new logo options drawn for the user to pick (Documents/Sondar Plans/logo options).
+- Six new logo options drawn.
 
 ## 2026-12-29 (evening)
 - Keys: Settings now opens with a Keys card. People paste their own Deepgram key (needed) and Groq key (optional), each with a "Get a free key" button. A key is tried against the provider before it is saved, and a wrong key says so.
@@ -100,10 +100,10 @@ exe              about 7.3 MB
 - Found: Groq's free plan allows 100 requests a day on the main model; after that Sondar uses the smaller one.
 
 ## 2026-12-29 (afternoon)
-- Tried a new pill (resting bar, hover hint, border countdown, connection-lost tap, auto-send, crash recovery, backup speech). The user did not like it: all of it was taken back out. Pill, internet handling and sounds are as in ecdf55e.
+- Tried a new pill (resting bar, hover hint, border countdown, connection-lost tap, auto-send, crash recovery, backup speech). It was too much: all of it was taken back out. Pill, internet handling and sounds are as in ecdf55e.
 - Kept: Settings > Usage shows words this week, Groq clean-ups left today, and the real Deepgram balance. Clean-up on/off switch in Settings.
 - Speech is Deepgram only, no backup service.
-- Lesson: keep it simple, one thing at a time; never reinstall while the user is recording (check the log first).
+- Lesson: keep it simple, one thing at a time; never install over Sondar while somebody is recording.
 - Pill is now solid black in light and dark (no glass), Sondar blue only in the wave. No green dot on Pasted, no yellow text. Copied shows just "Copied" and an X (no ring, no Ctrl V text). Problem messages are one short line; only a saved recording keeps a Retry button.
 - The style shows as a small grey word on Writing and Pasted when Ctrl + Shift + Win was used, at the start or at the end.
 - The pill fades out whole (it used to shrink to a thin sliver first).

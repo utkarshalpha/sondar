@@ -1,6 +1,6 @@
 # Privacy
 
-*Sondar 2, 31 December 2026*
+*31 December 2026*
 
 **Sondar has no server, no account and no tracking. The people who make Sondar get nothing from you: not your voice, not your words, not even that you use it.**
 

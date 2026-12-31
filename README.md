@@ -10,12 +10,13 @@ A free, open-source alternative to Wispr Flow for Windows. Written in Rust, it n
   Windows 11 · No account · No word limits · MIT licence
 </p>
 
+<p align="center"><a href="https://utkarshalpha.github.io/sondar/"><img src="assets/film.webp" width="800" alt="From the Sondar film: angry words are spoken, a polite mail appears"></a><br>
+<a href="https://utkarshalpha.github.io/sondar/">See the whole film with sound on the website</a></p>
+
 <p align="center"><a href="https://slint.dev"><picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/MadeWithSlint-logo-dark.svg">
   <img src="assets/MadeWithSlint-logo-light.svg" height="40" alt="Made with Slint">
 </picture></a></p>
-
-<p align="center"><img src="assets/window.png" width="800" alt="The Sondar window, and under it the small pill that shows your words while you talk"></p>
 
 ## How it works
 
@@ -27,7 +28,9 @@ A free, open-source alternative to Wispr Flow for Windows. Written in Rust, it n
 
 While you talk, a small pill above the taskbar shows your last words. Otherwise nothing is on the screen.
 
-- **Clean text.** "Um", repeats and "no wait, I mean…" are gone, and mistakes are fixed.
+<p align="center"><img src="assets/window.png" width="800" alt="The Sondar window, and under it the small pill that shows your words while you talk"></p>
+
+- **Clean text.** "Um", repeats and "no wait, I mean…" are gone, and mistakes are fixed. A misheard word is put right when the rest of what you said makes it clear. Prefer everything in small letters? One switch in Settings.
 - **English or Hinglish.** Mix Hindi and English as you like. It is written in English letters: *kal subah milte hain*.
 - **Formal** turns whatever you say, in whatever mood, into calm English for work. **Prompt** turns it into a clear task for AI tools. For your own style, say in a few words how it should sound.
 - **Dictionary.** Add the names and brands that should be spelled your way.

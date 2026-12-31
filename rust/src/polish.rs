@@ -180,20 +180,21 @@ pub fn write(heard: &str, lang: &str, style: Option<&str>) -> Written {
     w
 }
 
-/// "By the way" is sometimes heard as the Hindi word for brother: "bhaee the way". Nobody means that, and the clean-up is told
-/// to leave "bhai" alone.
-fn by_the_way(text: String) -> String {
-    ["bhaee the way", "bhaee, the way", "bhai the way", "bhai, the way"].iter().fold(text, |t, wrong| t.replace(wrong, "by the way"))
+/// "By the way" is sometimes heard as the Hindi word for brother: "bhaee the way, it works". With a comma after it nobody means
+/// that, and the clean-up is told to leave "bhai" alone. "Bhai, the way you did it" has no comma there and stays.
+fn by_the_way(text: &str) -> String {
+    ["bhaee the way,", "bhaee, the way,", "bhai the way,", "bhai, the way,"].iter().fold(text.to_string(), |t, wrong| t.replace(wrong, "by the way,"))
 }
 
 fn written(heard: &str, lang: &str, style: Option<&str>) -> Written {
-    let plain = by_the_way(roman(heard.trim()));
+    let plain = roman(heard.trim());
     let on = crate::util::load_json("settings.json")["cleanup"].as_bool().unwrap_or(true);
     let key = crate::util::key("groq");
     // nothing to improve in a word or two
     if plain.split_whitespace().count() <= 2 || (style.is_none() && (!on || key.is_empty())) {
         return Written { text: plain, how: How::Clean };
     }
+    let plain = by_the_way(&plain);
     if key.is_empty() {
         return Written { text: plain, how: How::Failed(Why::NoKey) };
     }
@@ -283,8 +284,8 @@ mod tests {
 
     #[test]
     fn by_the_way_is_not_a_brother() {
-        assert_eq!(by_the_way(roman("भाई the way, it works")), "by the way, it works");
-        assert_eq!(by_the_way(roman("check it once, भाई, the website works")), "check it once, bhaee, the website works");
+        assert_eq!(by_the_way(&roman("भाई the way, it works")), "by the way, it works");
+        assert_eq!(by_the_way(&roman("भाई, the way you did it is great")), "bhaee, the way you did it is great");
     }
 
     #[test]

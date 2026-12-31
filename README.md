@@ -31,7 +31,7 @@ While you talk, a small pill above the taskbar shows your last words. Otherwise 
 - **English or Hinglish.** Mix Hindi and English as you like. It is written in English letters: *kal subah milte hain*.
 - **Formal** turns whatever you say, in whatever mood, into calm English for work. **Prompt** turns it into a clear task for AI tools. For your own style, say in a few words how it should sound.
 - **Dictionary.** Add the names and brands that should be spelled your way.
-- **Nothing gets lost.** If the internet drops, the recording is kept, and its words come when you are online again. Your last 200 dictations are in History.
+- **The internet drops? Sondar tells you.** Two low taps, and it stops listening. What you said until then is kept, and when you are online again, you just go on. Your last 200 dictations are in History.
 - **Only the main voice.** If someone else talks nearby, their words are left out. History still shows them.
 
 ## How light it is

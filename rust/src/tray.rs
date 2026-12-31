@@ -145,8 +145,10 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 }
 
 /// Starts the tray on its own small thread.
+/// Comes back once the tray part is there: the dashboard looks for it the moment it opens, and would say that Sondar is off.
 pub fn start() {
-    std::thread::spawn(|| unsafe {
+    let (there, ready) = std::sync::mpsc::channel();
+    std::thread::spawn(move || unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2); // a sharp icon and menu
         let inst = GetModuleHandleW(std::ptr::null());
         let cls = wide(CLASS);
@@ -154,6 +156,7 @@ pub fn start() {
         RegisterClassW(&wc);
         TASKBAR_CREATED = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
         let hwnd = CreateWindowExW(0, cls.as_ptr(), cls.as_ptr(), 0, 0, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null());
+        let _ = there.send(());
         add(hwnd);
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let mut msg: MSG = std::mem::zeroed();
@@ -162,6 +165,7 @@ pub fn start() {
             DispatchMessageW(&msg);
         }
     });
+    let _ = ready.recv();
 }
 
 /// If Sondar is already running, asks that copy to open the dashboard (when `open`) and returns true.

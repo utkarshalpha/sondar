@@ -2,7 +2,7 @@
 
 Last update: 31 December 2026.
 
-Sondar is a native Windows app now, written in Rust. The release page still has the old Python app (1.0.3).
+Sondar is a native Windows app now, written in Rust. It is out since 31 December 2026.
 
 One phase at a time: build it, show it, get the yes. Only then the next one. Everything is tested together, once, before the release.
 
@@ -16,7 +16,7 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 | 5 | Setup that asks first, and removes itself cleanly | done |
 | 6 | README, privacy policy, licence notices | done |
 | 7 | Full test: 87 of 87 passed | done |
-| 8 | Film, website and release | waits for a yes |
+| 8 | Film, website and release | done |
 
 ## Before the release
 
@@ -27,7 +27,7 @@ One phase at a time: build it, show it, get the yes. Only then the next one. Eve
 - [x] Setup asks first; uninstall leaves nothing behind
 - [x] Language can be chosen, history can be cleared, start with Windows can be switched off
 - [x] Notices for every library inside, in the app and in the repository
-- [ ] "Made with Slint" beside the download link (comes with the new README, together with the release)
+- [x] "Made with Slint" in the README, on the website and on the release page
 - [x] Privacy policy, linked in setup and in Settings
 - [ ] Code signing: SignPath Foundation, free for open source. They sign projects that have already released, so this version goes out unsigned first
 

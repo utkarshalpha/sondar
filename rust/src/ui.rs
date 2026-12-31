@@ -10,7 +10,7 @@ slint::slint! {
     // the colours, and what the window tells its parts
     export global T {
         in-out property <bool> dark;
-        in-out property <int> glass: 2;     // 0 clear, 1 light, 2 balanced, 3 frosted
+        in-out property <int> glass: 0;     // 0 clear, 1 light, 2 balanced, 3 frosted
         in-out property <bool> solid;       // this Windows has no glass
         in-out property <bool> calm;        // Windows is set to show no animations
         in-out property <bool> keys;        // the keyboard was used last: show where you are
@@ -598,6 +598,7 @@ slint::slint! {
         in property <string> speak: "en";
         in property <bool> cleanup;
         in property <bool> only-me;
+        in property <bool> small-letters;
         in property <bool> pill-words;
         in property <bool> with-windows;
         in-out property <bool> link-copied;
@@ -939,6 +940,8 @@ slint::slint! {
                         Card { title: "How Sondar behaves"; tight: true;
                             Switch { label: "Clean up what I say"; what: root.no-groq ? "Needs a Groq key. Until then your words go out exactly as heard." : "Ctrl + Win removes fillers and fixes mistakes. Off: your words go out exactly as heard. Styles always clean up.";
                                 enabled: !root.no-groq; on: root.cleans; flipped(v) => { root.set-flag("cleanup", v); } }
+                            Switch { label: "Only small letters"; what: "Everything is written in lower case, names and first words too.";
+                                on: root.small-letters; flipped(v) => { root.set-flag("small_letters", v); } }
                             Switch { label: "Show words in the pill"; what: "Your words appear in the pill as you speak. Off: only the moving bars.";
                                 on: root.pill-words; flipped(v) => { root.set-flag("pill_words", v); } }
                             Switch { label: "Only the main voice"; what: "When one person says most of the words, the others are left out. History shows what was left out.";

@@ -6,20 +6,32 @@ use std::time::{Duration, Instant};
 use crate::hinglish::hinglish;
 use crate::util::log;
 
-const CLEANUP: &str = "You clean up dictated text before it is pasted. Remove filler words (um, uh, like, you know), \
-false starts and repeats. When the speaker corrects themselves (\"no wait\", \"actually\", \"I mean\"), \
+const CLEANUP: &str = "You clean up dictated text before it is pasted. The speech-to-text step mishears words: it writes a real word \
+that sounds like the one that was said but makes no sense there. So read all of it first and work out what the person is talking about. \
+Then check each word against that subject, and where a word does not fit but one that sounds like it does, write the one that fits. \
+In talk about storage and deploying, \"put it in the history packet\" is \"put it in the S3 bucket\" and \"what rights does IIM give\" is \
+\"what rights does IAM give\"; in talk about cooking, \"two cups of flower\" is \"two cups of flour\". Change a word only when the \
+subject makes it clear and the new word sounds like the one you see (never swap in a word just because its meaning fits); if you cannot tell what was said, leave it as it is, and never guess the name of a person, a number, a date or an amount. \
+Remove filler words (um, uh, like, you know), false starts and repeats. When the speaker corrects themselves (\"no wait\", \"actually\", \"I mean\"), \
 keep only the corrected version. Fix grammar, punctuation and capitalisation. If they dictate a list, \
-format it as a list. Spoken \"new line\" / \"new paragraph\" become line breaks. Keep their words, tone \
+format it as a list. Spoken \"new line\" / \"new paragraph\" become line breaks. Apart from that keep their words, tone \
 and language; do not summarise, answer questions, or add anything. Reply with the cleaned text only. \
-Keep existing line breaks. Keep names and brand spellings exactly as given.";
+Keep existing line breaks.";
 
 const HINGLISH_NOTE: &str = "\nThe person speaks Indian English and Hinglish (Hindi and English mixed). The Hindi words are already \
-written in English letters the way Indians type Hinglish in chat (\"tum kya kar rahe ho\", \"kal milte hain\"): keep them exactly \
-like that, do not translate anything, and keep every Hindi word Hindi and every English word English, in the same order. Keep names \
-exactly as spelled. Fix only English words that were spelled by sound (for example \"let\" meaning late, \"mitting\" meaning meeting), \
+written in English letters the way Indians type Hinglish in chat (\"tum kya kar rahe ho\", \"kal milte hain\"): leave their \
+spelling as it is, do not translate anything, and keep Hindi words Hindi and English words English, in the same order. Misheard words are fixed \
+here too, in both languages: \"history mein packet bana do\" is \"S3 mein bucket bana do\", \"file bechkar dekho\" (selling) is \"file bhejkar dekho\" \
+(sending). A sentence in English can hold one word that was heard as Hindi by mistake. Only when it breaks the sentence and an English word that \
+sounds like it repairs it, write that English word (\"open the ham page\" is \"open the home page\", \"please check ek again\" is \"please check it \
+again\"). The small words people add when they talk are meant and always stay: bhai, yaar, haan, na, bas, matlab, theek hai (\"check it once, \
+bhai\", \"this is good yaar\"). Also fix English words that were spelled by sound (for example \"let\" meaning late, \"mitting\" meaning meeting), \
 obvious number glitches: a number heard twice, as a digit and as a word in English or Hindi (\"5 five:zero\", \"5 panch\", \"10 das\") -> just the digit (\"5\", \"10\"), capital letters and punctuation. Never use Devanagari or Urdu script.";
 
-const MODELS: [&str; 2] = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"]; // the second has its own limit when the first is full
+/// Asked in this order; each has its own free limit a day. With each: how much it thinks, and the longest dictation (in letters)
+/// that fits into its limit a minute. The second is a preview at Groq: should they take it away, the third is asked.
+const MODELS: [(&str, &str, usize); 3] =
+    [("openai/gpt-oss-120b", "low", usize::MAX), ("qwen/qwen3.8-27b", "none", 2500), ("openai/gpt-oss-20b", "low", usize::MAX)];
 
 /// Until when a model is full, as Groq said, and with which key: asking it sooner would only keep you waiting.
 static FULL: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
@@ -45,7 +57,7 @@ pub enum How {
 pub enum Why {
     NoKey,
     KeyRefused,
-    /// both models are full for now
+    /// all models are full for now
     Limit,
     NoAnswer,
 }
@@ -117,6 +129,10 @@ fn ask(key: &str, model: &str, system: &str, text: &str, effort: &str, secs: u64
             FULL.lock().unwrap_or_else(|e| e.into_inner()).push((key.into(), model.into(), Instant::now() + Duration::from_secs_f32(wait)));
             return Err(No::Limit);
         }
+        Err(ureq::Error::Status(code @ (400 | 404), _)) => {
+            log(&format!("groq refused {model}: {code}")); // it no longer offers this model, or not for this text: the next one is asked
+            return Err(No::Useless);
+        }
         Err(ureq::Error::Status(code, _)) => {
             log(&format!("groq said {code}"));
             return Err(if matches!(code, 401..=403) { No::Key } else { No::Silent });
@@ -157,7 +173,21 @@ If a word in this list is itself a misspelling of a well-known name, write the r
 
 /// Your words, ready to paste. `lang` is Deepgram's: "hi" (Hinglish in English letters) or "en".
 pub fn write(heard: &str, lang: &str, style: Option<&str>) -> Written {
-    let plain = roman(heard.trim());
+    let mut w = written(heard, lang, style);
+    if crate::util::load_json("settings.json")["small_letters"].as_bool().unwrap_or(false) {
+        w.text = w.text.to_lowercase(); // done here, last of all, so it holds for every style and without a clean-up too
+    }
+    w
+}
+
+/// "By the way" is sometimes heard as the Hindi word for brother: "bhaee the way". Nobody means that, and the clean-up is told
+/// to leave "bhai" alone.
+fn by_the_way(text: String) -> String {
+    ["bhaee the way", "bhaee, the way", "bhai the way", "bhai, the way"].iter().fold(text, |t, wrong| t.replace(wrong, "by the way"))
+}
+
+fn written(heard: &str, lang: &str, style: Option<&str>) -> Written {
+    let plain = by_the_way(roman(heard.trim()));
     let on = crate::util::load_json("settings.json")["cleanup"].as_bool().unwrap_or(true);
     let key = crate::util::key("groq");
     // nothing to improve in a word or two
@@ -187,14 +217,17 @@ pub fn write(heard: &str, lang: &str, style: Option<&str>) -> Written {
 fn clean(key: &str, plain: &str, lang: &str) -> Result<String, No> {
     let prompt = format!("{CLEANUP}{}{}", if lang == "hi" { HINGLISH_NOTE } else { "" }, words_note());
     let mut no = No::Silent;
-    for model in MODELS {
-        match ask(key, model, &prompt, plain, "low", 8) {
+    for (model, effort, longest) in MODELS {
+        if plain.chars().count() > longest {
+            continue;
+        }
+        match ask(key, model, &prompt, plain, effort, 8) {
             Ok(out) if fair(&out, plain, lang) => return Ok(roman(&out)),
             Ok(out) => {
                 log(&format!("clean-up not used: {} letters for {}", out.chars().count(), plain.chars().count()));
-                return Err(No::Useless);
+                no = No::Useless; // the next model may do better
             }
-            Err(No::Limit) => no = No::Limit, // the other model
+            Err(e @ (No::Limit | No::Useless)) => no = e,
             Err(e) => return Err(e),
         }
     }
@@ -220,12 +253,13 @@ fn styled(key: &str, plain: &str, style: &str) -> Result<String, No> {
         None => (crate::styles::FORMAL, 2.0, 160.0),
     };
     let prompt = format!("{base}{}", words_note());
-    // the main model thinks a little; the backup model thinks briefly (thinking longer, it went round in circles and answered nothing)
-    let mut no = No::Useless;
-    for (model, effort) in [(MODELS[0], "medium"), (MODELS[0], "low"), (MODELS[1], "low")] {
-        if no == No::Limit && model == MODELS[0] {
-            continue; // this model is full: straight to the backup
+    // the main model thinks a little; the others think briefly or not at all (thinking longer, the small one went round in circles and answered nothing)
+    let (mut no, mut asked) = (No::Useless, "");
+    for (model, effort, longest) in [(MODELS[0].0, "medium", usize::MAX)].into_iter().chain(MODELS) {
+        if plain.chars().count() > longest || (no == No::Limit && model == asked) {
+            continue; // too long for this one, or it just said that it is full
         }
+        asked = model;
         match ask(key, model, &prompt, plain, effort, 15) {
             Ok(out) if !out.contains("```") && (out.chars().count() as f64) < plain.chars().count() as f64 * times + extra => {
                 // bold marks come in pairs; a single one is part of what you said
@@ -246,6 +280,12 @@ fn styled(key: &str, plain: &str, style: &str) -> Result<String, No> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn by_the_way_is_not_a_brother() {
+        assert_eq!(by_the_way(roman("भाई the way, it works")), "by the way, it works");
+        assert_eq!(by_the_way(roman("check it once, भाई, the website works")), "check it once, bhaee, the website works");
+    }
 
     #[test]
     fn excuses_are_not_pasted_but_your_own_sorry_is() {

@@ -190,3 +190,15 @@ exe              about 7.3 MB
   - Right after a start, the window said for two seconds that Sondar is off.
 - Memory, private: 3 MB after a start, 4 to 6 MB over 60 real dictations, 7 MB for the window while it is open.
 - Not tested yet: Windows 10, other real screens (only drawn at 100 to 200 %), a full disk, a PC that really goes to sleep while you talk.
+
+## 2026-12-31 (noon): words that fit
+- The clean-up (Ctrl + Win) first works out what you are talking about, and then puts a misheard word right when one that sounds like it fits: talking about storage, "S3 packet" becomes "S3 bucket". In English and in Hinglish.
+- What it cannot tell stays as heard: names, numbers, and words that are too far off. Names that only you know belong in the Dictionary.
+- Three free models instead of two. When the strongest one has reached its limit for the day, a second one takes over, then the small one: about 300 clean-ups a day instead of 200.
+- When Groq takes a model away, the next one is asked. Before, that would have ended every clean-up.
+
+## 2026-12-31 (afternoon): English stays English
+- When you set Hinglish and speak a whole sentence in English, one word is sometimes heard as Hindi. If it breaks the sentence, the clean-up now writes the English word that sounds like it: "the ham page" becomes "the home page", "bhaee the way" becomes "by the way". Small words you mean, like yaar, bhai and theek hai, stay.
+- New switch in Settings: Only small letters. Names and first words are written small too, in every style.
+- The window is clear from the start, so what is behind it shows through. Settings still has Light, Balanced and Frosted.
+- Checked: 41 automatic checks, the new switch pressed in the finished file and still on after a restart, two spoken sentences through the finished file.

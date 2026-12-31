@@ -59,7 +59,7 @@ pub fn shots(steps: &str, out: &Path) {
             "days": app.get_days().iter().map(String::from).collect::<Vec<_>>(), "saved": app.get_saved().as_str(), "month": app.get_month().as_str(),
             "style": app.get_mode().as_str(), "style note": app.get_style_note().as_str(), "word note": app.get_word_note().as_str(),
             "deepgram": [app.get_dg_saved().as_str(), app.get_dg_msg().as_str()], "groq": [app.get_groq_saved().as_str(), app.get_groq_msg().as_str()],
-            "speak": app.get_speak().as_str(), "switches": [app.get_cleanup(), app.get_pill_words(), app.get_only_me(), app.get_with_windows()],
+            "speak": app.get_speak().as_str(), "switches": [app.get_cleanup(), app.get_pill_words(), app.get_only_me(), app.get_with_windows(), app.get_small_letters()],
             "groq left": app.get_groq_left().as_str(), "credit": app.get_balance().as_str(),
             "opened": window::pretend(|p| p.opened.clone()), "closed": window::pretend(|p| p.closed),
         })),
@@ -455,6 +455,7 @@ fn show_settings(app: &App) {
     app.set_cleanup(on("cleanup"));
     app.set_only_me(on("my_voice_only"));
     app.set_pill_words(on("pill_words"));
+    app.set_small_letters(s["small_letters"].as_bool().unwrap_or(false));
     app.set_with_windows(install::starts_with_windows());
     app.set_speak(if s["speak"].as_str().unwrap_or("en") == "en" { "en" } else { "hinglish" }.into());
     show_words(app); // the language decides what the words are good for

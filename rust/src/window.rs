@@ -408,7 +408,7 @@ impl Win {
         let dark = system_dark();
         let t = self.ui.t();
         t.set_dark(dark);
-        t.set_glass(crate::util::load_json("settings.json")["glass"].as_i64().unwrap_or(2).clamp(0, 3) as i32);
+        t.set_glass(crate::util::load_json("settings.json")["glass"].as_i64().unwrap_or(0).clamp(0, 3) as i32);
         let hwnd = self.hwnd.get();
         if hwnd.is_null() {
             return;
